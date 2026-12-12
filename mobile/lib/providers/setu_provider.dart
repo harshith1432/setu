@@ -129,8 +129,17 @@ class SetuProvider with ChangeNotifier {
     language: 'en',
   );
 
+  bool _isDisposed = false;
+
   SetuProvider() {
     _loadSessionFromPreferences();
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_isDisposed) {
+      super.notifyListeners();
+    }
   }
 
   // Getters
@@ -257,11 +266,13 @@ class SetuProvider with ChangeNotifier {
       // Default fallback
     } finally {
       _isInitialized = true;
-      notifyListeners();
-      // Fetch live real-time ambient weather for the saved location
-      refreshLiveWeather();
-      // Start real-time background sync (every 3 seconds)
-      startAutoRefresh(interval: const Duration(seconds: 3));
+      if (!_isDisposed) {
+        notifyListeners();
+        // Fetch live real-time ambient weather for the saved location
+        refreshLiveWeather();
+        // Start real-time background sync (every 3 seconds)
+        startAutoRefresh(interval: const Duration(seconds: 3));
+      }
     }
   }
 
@@ -1480,6 +1491,7 @@ class SetuProvider with ChangeNotifier {
   StreamSubscription<ShedData?>? _firestoreTelemetrySub;
 
   void startAutoRefresh({Duration interval = const Duration(seconds: 3)}) {
+    if (_isDisposed) return;
     _telemetryPollTimer?.cancel();
     _telemetryPollTimer = Timer.periodic(interval, (_) async {
       await fetchLiveShedData(silent: true);
@@ -1609,6 +1621,7 @@ class SetuProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
     stopAutoRefresh();
     super.dispose();
   }

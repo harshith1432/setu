@@ -35,8 +35,6 @@
 	<string>Setu uses your location to fetch live local weather and protect your silkworm rearing shed microclimate.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Setu uses your location to keep shed weather alerts accurate.</string>
-	<key>GIDClientID</key>
-	<string>$(FIREBASE_IOS_CLIENT_ID)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

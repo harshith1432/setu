@@ -1,0 +1,129 @@
+workflows:
+  android-release:
+    name: Setu Android APK & AAB
+    max_build_duration: 60
+    instance_type: linux_x2
+    scripts:
+      - name: Restore optional Firebase Android config
+        script: |
+          if [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > mobile/android/app/google-services.json
+          fi
+      - name: Get packages, analyze & test
+        script: |
+          cd mobile
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+      - name: Build Android APK & App Bundle
+        script: |
+          cd mobile
+          DART_DEFINES=""
+          [ -n "${FIREBASE_ANDROID_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_ANDROID_API_KEY=$FIREBASE_ANDROID_API_KEY"
+          flutter build apk --release $DART_DEFINES
+          flutter build appbundle --release $DART_DEFINES
+    artifacts:
+      - mobile/build/app/outputs/flutter-apk/*.apk
+      - mobile/build/app/outputs/bundle/release/*.aab
+
+  ios-unsigned-sideload:
+    name: Setu iOS Unsigned IPA (Free Apple ID / Sideloadly)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Restore optional Firebase iOS config & sync Info.plist
+        script: |
+          if [ -n "${GOOGLE_SERVICE_INFO_PLIST_B64:-}" ]; then
+            echo "$GOOGLE_SERVICE_INFO_PLIST_B64" | base64 --decode > mobile/ios/Runner/GoogleService-Info.plist
+            CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            REV_ID=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            if [ -n "$CLIENT_ID" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :GIDClientID string $CLIENT_ID" mobile/ios/Runner/Info.plist
+            fi
+            if [ -n "$REV_ID" ]; then
+              /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $REV_ID" mobile/ios/Runner/Info.plist
+            fi
+          elif [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :GIDClientID string $FIREBASE_IOS_CLIENT_ID" mobile/ios/Runner/Info.plist
+          fi
+      - name: Get packages, analyze, test & install iOS Pods
+        script: |
+          cd mobile
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          cd ios
+          pod install --repo-update
+      - name: Build unsigned iOS app and package IPA
+        script: |
+          cd mobile
+          DART_DEFINES=""
+          [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
+          [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
+          [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_CLIENT_ID=$FIREBASE_IOS_CLIENT_ID"
+          flutter build ios --release --no-codesign $DART_DEFINES
+          mkdir -p build/ios/ipa/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -r Setu-unsigned.ipa Payload
+          rm -rf Payload
+    artifacts:
+      - mobile/build/ios/ipa/Setu-unsigned.ipa
+
+  ios-signed-ipa:
+    name: Setu iOS Signed IPA (Apple Developer / OTA & TestFlight)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      ios_signing:
+        distribution_type: ad_hoc
+        bundle_identifier: io.sericare.setu
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Restore optional Firebase iOS config & sync Info.plist
+        script: |
+          if [ -n "${GOOGLE_SERVICE_INFO_PLIST_B64:-}" ]; then
+            echo "$GOOGLE_SERVICE_INFO_PLIST_B64" | base64 --decode > mobile/ios/Runner/GoogleService-Info.plist
+            CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            REV_ID=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            if [ -n "$CLIENT_ID" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :GIDClientID string $CLIENT_ID" mobile/ios/Runner/Info.plist
+            fi
+            if [ -n "$REV_ID" ]; then
+              /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $REV_ID" mobile/ios/Runner/Info.plist
+            fi
+          elif [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :GIDClientID string $FIREBASE_IOS_CLIENT_ID" mobile/ios/Runner/Info.plist
+          fi
+      - name: Get packages, analyze, test & install iOS Pods
+        script: |
+          cd mobile
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          cd ios
+          pod install --repo-update
+      - name: Apply Xcode code signing profiles
+        script: |
+          xcode-project use-profiles --project mobile/ios/Runner.xcodeproj
+      - name: Build signed iOS IPA
+        script: |
+          cd mobile
+          DART_DEFINES=""
+          [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
+          [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
+          [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_CLIENT_ID=$FIREBASE_IOS_CLIENT_ID"
+          flutter build ipa --release --export-options-plist=/Users/builder/export_options.plist $DART_DEFINES
+    artifacts:
+      - mobile/build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
