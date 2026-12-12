@@ -63,6 +63,14 @@ workflows:
       - name: Build unsigned iOS app and package IPA
         script: |
           cd mobile
+          if [ -f "ios/Runner/GoogleService-Info.plist" ]; then
+            PLIST_API_KEY=$(/usr/libexec/PlistBuddy -c "Print :API_KEY" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :GOOGLE_APP_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            FIREBASE_IOS_API_KEY="${FIREBASE_IOS_API_KEY:-$PLIST_API_KEY}"
+            FIREBASE_IOS_APP_ID="${FIREBASE_IOS_APP_ID:-$PLIST_APP_ID}"
+            FIREBASE_IOS_CLIENT_ID="${FIREBASE_IOS_CLIENT_ID:-$PLIST_CLIENT_ID}"
+          fi
           DART_DEFINES=""
           [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
           [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
@@ -119,6 +127,14 @@ workflows:
       - name: Build signed iOS IPA
         script: |
           cd mobile
+          if [ -f "ios/Runner/GoogleService-Info.plist" ]; then
+            PLIST_API_KEY=$(/usr/libexec/PlistBuddy -c "Print :API_KEY" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :GOOGLE_APP_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            FIREBASE_IOS_API_KEY="${FIREBASE_IOS_API_KEY:-$PLIST_API_KEY}"
+            FIREBASE_IOS_APP_ID="${FIREBASE_IOS_APP_ID:-$PLIST_APP_ID}"
+            FIREBASE_IOS_CLIENT_ID="${FIREBASE_IOS_CLIENT_ID:-$PLIST_CLIENT_ID}"
+          fi
           DART_DEFINES=""
           [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
           [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
