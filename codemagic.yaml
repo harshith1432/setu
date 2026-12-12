@@ -56,6 +56,7 @@ workflows:
         script: |
           cd mobile
           flutter pub get
+          flutter precache --ios
           flutter analyze --no-fatal-infos
           flutter test
           cd ios
@@ -117,6 +118,7 @@ workflows:
         script: |
           cd mobile
           flutter pub get
+          flutter precache --ios
           flutter analyze --no-fatal-infos
           flutter test
           cd ios
