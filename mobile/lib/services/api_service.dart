@@ -277,6 +277,35 @@ class ApiService {
     return false;
   }
 
+  Future<Map<String, dynamic>?> getAssignedDevicesStatus() async {
+    for (final base in candidateUrls) {
+      try {
+        final res = await http
+            .get(Uri.parse('$base/iot/devices/status'), headers: _headers)
+            .timeout(const Duration(seconds: 4));
+        if (res.statusCode == 200) {
+          _workingBaseUrl = base;
+          final decoded = jsonDecode(res.body);
+          if (decoded is Map<String, dynamic>) {
+            return decoded;
+          }
+          if (decoded is List) {
+            final devices = List<Map<String, dynamic>>.from(decoded);
+            final first = devices.isNotEmpty ? devices.first : null;
+            return {
+              'devices': devices,
+              'assigned_device_id': first?['device_id'],
+              'device_online':
+                  first?['status'] == 'ONLINE' || first?['is_active'] == true,
+              'assignment_status': first != null ? 'ASSIGNED' : 'UNASSIGNED',
+            };
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
   Future<Map<String, dynamic>?> setGrowthStage(String shedId, int stage) async {
     for (final base in candidateUrls) {
       try {

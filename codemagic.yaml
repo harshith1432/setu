@@ -38,15 +38,19 @@ workflows:
       - name: Restore optional Firebase iOS config & sync Info.plist
         script: |
           if [ -n "${GOOGLE_SERVICE_INFO_PLIST_B64:-}" ]; then
-            echo "$GOOGLE_SERVICE_INFO_PLIST_B64" | base64 --decode > mobile/ios/Runner/GoogleService-Info.plist
+            printf '%s' "$GOOGLE_SERVICE_INFO_PLIST_B64" | tr -d '\r\n ' | (base64 --decode 2>/dev/null || base64 -D) > mobile/ios/Runner/GoogleService-Info.plist
+            PLIST_BID=$(/usr/libexec/PlistBuddy -c "Print :BUNDLE_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            echo "Restored GoogleService-Info.plist (BUNDLE_ID=$PLIST_BID)"
             CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             REV_ID=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             if [ -n "$CLIENT_ID" ]; then
               /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :GIDClientID string $CLIENT_ID" mobile/ios/Runner/Info.plist
+              echo "Synced GIDClientID into Info.plist"
             fi
             if [ -n "$REV_ID" ]; then
               /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $REV_ID" mobile/ios/Runner/Info.plist
+              echo "Synced REVERSED_CLIENT_ID URL scheme into Info.plist"
             fi
           elif [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ]; then
             /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
@@ -100,15 +104,19 @@ workflows:
       - name: Restore optional Firebase iOS config & sync Info.plist
         script: |
           if [ -n "${GOOGLE_SERVICE_INFO_PLIST_B64:-}" ]; then
-            echo "$GOOGLE_SERVICE_INFO_PLIST_B64" | base64 --decode > mobile/ios/Runner/GoogleService-Info.plist
+            printf '%s' "$GOOGLE_SERVICE_INFO_PLIST_B64" | tr -d '\r\n ' | (base64 --decode 2>/dev/null || base64 -D) > mobile/ios/Runner/GoogleService-Info.plist
+            PLIST_BID=$(/usr/libexec/PlistBuddy -c "Print :BUNDLE_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            echo "Restored GoogleService-Info.plist (BUNDLE_ID=$PLIST_BID)"
             CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             REV_ID=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" mobile/ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             if [ -n "$CLIENT_ID" ]; then
               /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :GIDClientID string $CLIENT_ID" mobile/ios/Runner/Info.plist
+              echo "Synced GIDClientID into Info.plist"
             fi
             if [ -n "$REV_ID" ]; then
               /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $REV_ID" mobile/ios/Runner/Info.plist
+              echo "Synced REVERSED_CLIENT_ID URL scheme into Info.plist"
             fi
           elif [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ]; then
             /usr/libexec/PlistBuddy -c "Delete :GIDClientID" mobile/ios/Runner/Info.plist 2>/dev/null || true

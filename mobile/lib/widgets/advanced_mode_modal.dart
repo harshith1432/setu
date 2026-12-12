@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/setu_provider.dart';
 import '../l10n/app_localizations.dart';
+import 'esp32_assignment_badge.dart';
 
 class AdvancedModeModal extends StatefulWidget {
   const AdvancedModeModal({super.key});
@@ -140,6 +141,11 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                 onPressed: () => Navigator.pop(context),
               ),
             ],
+          ),
+          const SizedBox(height: 6),
+          Esp32AssignmentBadge(
+            deviceId: provider.shedData.assignedDeviceId,
+            isOnline: provider.shedData.deviceOnline,
           ),
           const SizedBox(height: 12),
 

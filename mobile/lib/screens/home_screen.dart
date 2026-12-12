@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../providers/setu_provider.dart';
 import '../l10n/app_localizations.dart';
 import '../widgets/live_weather_card.dart';
+import '../widgets/esp32_assignment_badge.dart';
 import 'products_screen.dart';
 import 'orders_screen.dart';
 
@@ -516,6 +517,12 @@ class HomeScreen extends StatelessWidget {
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                Esp32AssignmentBadge(
+                  deviceId: shed.assignedDeviceId,
+                  isOnline: shed.deviceOnline,
+                  fontSize: 10.5,
                 ),
                 const SizedBox(height: 10),
                 SingleChildScrollView(

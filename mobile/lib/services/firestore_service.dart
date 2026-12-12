@@ -270,6 +270,8 @@ class FirestoreService {
     bool isAutoMode = false,
     int? value,
     String? source,
+    String? farmerId,
+    String? deviceId,
   }) async {
     if (!isAvailable) return false;
     try {
@@ -290,6 +292,9 @@ class FirestoreService {
       await cmdRef.set({
         'command_id': cmdRef.id,
         'shed_id': shedId,
+        if (farmerId != null && farmerId.isNotEmpty) 'farmer_id': farmerId,
+        if (farmerId != null && farmerId.isNotEmpty) 'owner_farmer_id': farmerId,
+        if (deviceId != null && deviceId.isNotEmpty) 'device_id': deviceId,
         'actuator': actuator,
         'state': state ? 1 : 0,
         if (value != null) 'value': value,
@@ -305,6 +310,9 @@ class FirestoreService {
       await shedRef.set({
         'is_auto_mode': isAutoMode,
         'actuators': actuatorsMap,
+        if (farmerId != null && farmerId.isNotEmpty) 'farmer_id': farmerId,
+        if (farmerId != null && farmerId.isNotEmpty) 'owner_farmer_id': farmerId,
+        if (deviceId != null && deviceId.isNotEmpty) 'assigned_device_id': deviceId,
         'updated_at': nowIso,
       }, SetOptions(merge: true));
 
@@ -315,18 +323,35 @@ class FirestoreService {
     }
   }
 
-  /// Persist Auto/Manual control mode changes to the shed document in Firestore.
+  /// Persist Auto/Manual control mode and target changes to the shed document in Firestore.
   Future<bool> updateShedAutoMode({
     required String shedId,
     required bool isAutoMode,
     ActuatorStates? actuators,
+    String? farmerId,
+    String? deviceId,
+    bool? isAdvancedMode,
+    double? tempTarget,
+    double? humidityTarget,
+    double? airQualityTarget,
+    double? lightLuxTarget,
+    int? lightBrightness,
   }) async {
     if (!isAvailable) return false;
     try {
       final nowIso = DateTime.now().toUtc().isoformat();
       await firestore.collection('sheds').doc(shedId).set({
         'is_auto_mode': isAutoMode,
+        if (isAdvancedMode != null) 'is_advanced_mode': isAdvancedMode,
+        if (tempTarget != null) 'temp_target': tempTarget,
+        if (humidityTarget != null) 'humidity_target': humidityTarget,
+        if (airQualityTarget != null) 'air_quality_target': airQualityTarget,
+        if (lightLuxTarget != null) 'light_lux_target': lightLuxTarget,
+        if (lightBrightness != null) 'light_brightness': lightBrightness,
         if (actuators != null) 'actuators': actuators.toJson(),
+        if (farmerId != null && farmerId.isNotEmpty) 'farmer_id': farmerId,
+        if (farmerId != null && farmerId.isNotEmpty) 'owner_farmer_id': farmerId,
+        if (deviceId != null && deviceId.isNotEmpty) 'assigned_device_id': deviceId,
         'updated_at': nowIso,
       }, SetOptions(merge: true));
       return true;
@@ -419,6 +444,14 @@ class FirestoreService {
       airQualityTarget: (map['air_quality_target'] as num?)?.toDouble() ?? 80.0,
       lightLuxTarget: (map['light_lux_target'] as num?)?.toDouble() ?? 25.0,
       photoperiodMode: map['photoperiod_mode']?.toString() ?? 'DAY',
+      assignedDeviceId: (map['assigned_device_id']?.toString().trim().isNotEmpty == true)
+          ? map['assigned_device_id'].toString().trim()
+          : null,
+      deviceOnline: map['device_online'] == true,
+      assignmentStatus: map['assignment_status']?.toString() ??
+          ((map['assigned_device_id']?.toString().trim().isNotEmpty == true)
+              ? 'ASSIGNED'
+              : 'UNASSIGNED'),
       lastUpdated: ts,
     );
   }

@@ -914,11 +914,12 @@
 <th>Breed</th>
 <th>Stage</th>
 <th>Status</th>
+<th>ESP32 Device</th>
 <th>Actions</th>
 </tr>
 </thead>
 <tbody id="farmersTableBody">
-<tr><td colspan="10" style="text-align: center; padding: 24px;">Loading farmers from database...</td></tr>
+<tr><td colspan="11" style="text-align: center; padding: 24px;">Loading farmers from database...</td></tr>
 </tbody>
 </table>
 </div><div class="pagination-wrap" id="farmersPaginationWrap">
@@ -1045,7 +1046,9 @@
 <tr><th class="th-bulk-select" style="width: 44px; text-align: center;" title="Select All Rows"><input aria-label="Select All" class="bulk-select-all" onchange="SetuTableManager.toggleSelectAll('devicesTable', this.checked)" type="checkbox"/></th>
 <th>Device ID</th>
 <th>Device Name</th>
+<th>Assigned Farmer</th>
 <th>Assigned Shed</th>
+<th>Assignment</th>
 <th>Firmware</th>
 <th>Auth Mode</th>
 <th>Status</th>
@@ -1054,7 +1057,7 @@
 </tr>
 </thead>
 <tbody id="devicesTableBody">
-<tr><td colspan="9" style="text-align: center; padding: 24px;">Loading devices...</td></tr>
+<tr><td colspan="11" style="text-align: center; padding: 24px;">Loading devices...</td></tr>
 </tbody>
 </table>
 </div><div class="pagination-wrap" id="devicesPaginationWrap">

@@ -403,3 +403,461 @@ def test_usb_bridge_protocol_and_cli_helpers():
         "light_brightness": 35,
     }
     bridge.stop()
+
+
+def _cleanup_test_entities(user_ids: list[str], shed_ids: list[str], device_ids: list[str]) -> None:
+    """Removes ephemeral test users, sheds, and devices from local stores and Firestore."""
+    from app.services import db_service
+
+    with db_service._fallback_users_lock:
+        users = db_service._load_fallback_users()
+        changed = False
+        for uid in user_ids:
+            if uid in users:
+                users.pop(uid, None)
+                changed = True
+        if changed:
+            with open(db_service.FALLBACK_USERS_FILE, "w", encoding="utf-8") as f:
+                json.dump(users, f, indent=2)
+
+    with db_service._fallback_sheds_lock:
+        sheds = db_service._load_fallback_sheds()
+        changed = False
+        for sid in shed_ids:
+            if sid in sheds:
+                sheds.pop(sid, None)
+                changed = True
+        if changed:
+            with open(db_service.FALLBACK_SHEDS_FILE, "w", encoding="utf-8") as f:
+                json.dump(sheds, f, indent=2)
+
+    with db_service._fallback_devices_lock:
+        devs = db_service._load_fallback_devices()
+        changed = False
+        for did in device_ids:
+            if did in devs:
+                devs.pop(did, None)
+                changed = True
+        if changed:
+            db_service._write_fallback_devices(devs)
+
+    if firestore_service.is_available and firestore_service.client is not None:
+        for uid in user_ids:
+            try:
+                firestore_service.client.collection("users").document(uid).delete()
+            except Exception:
+                pass
+        for sid in shed_ids:
+            try:
+                firestore_service.client.collection("sheds").document(sid).delete()
+            except Exception:
+                pass
+        for did in device_ids:
+            try:
+                firestore_service.client.collection("devices").document(did).delete()
+            except Exception:
+                pass
+
+    for sid in shed_ids:
+        telemetry_service.sheds.pop(sid, None)
+    db_service.invalidate_user_cache()
+    db_service.invalidate_device_cache()
+
+
+def test_unique_shed_allocation_firebase_only(monkeypatch):
+    """
+    Verify get_next_available_shed_id allocates unique shed_XX sequentially even
+    when USE_FIREBASE_ONLY=true / is_postgres_available() is False.
+    """
+    from app.services import db_service
+
+    monkeypatch.setattr(db_service, "is_postgres_available", lambda: False)
+    fake_farmers = [{"id": "f1", "shed_id": "shed_01", "role": "farmer"}]
+    monkeypatch.setattr(db_service, "get_all_farmers", lambda: list(fake_farmers))
+    monkeypatch.setattr(db_service, "_load_fallback_users", lambda: {})
+    monkeypatch.setattr(db_service, "_load_fallback_sheds", lambda: {"shed_01": {"id": "shed_01"}})
+    monkeypatch.setattr(firestore_service, "_db", None)
+
+    next_1 = db_service.get_next_available_shed_id()
+    assert next_1 == "shed_02"
+    fake_farmers.append({"id": "f2", "shed_id": next_1, "role": "farmer"})
+    next_2 = db_service.get_next_available_shed_id()
+    assert next_2 == "shed_03"
+    assert next_1 != next_2
+
+
+def test_cloud_first_websocket_ownership_isolation_and_reconnect():
+    """
+    End-to-end verification of Cloud-First -> Backend Push -> ESP32 WebSocket:
+    1. Unique shed_id allocation for newly registered Farmer A & Farmer B.
+    2. WebSocket auth gate (rejects bad key with 1008) & ONLINE -> REGISTERED (UNASSIGNED).
+    3. Unassigned ESP32 NEVER receives commands from any farmer.
+    4. Admin assigns ESP32 to Farmer A -> live WS receives ASSIGNED; admin/farmers & admin/devices update.
+    5. Farmer A overrides shed_A -> WS receives SET_STATE with matching farmer_id and sends ACK -> APPLIED.
+    6. Farmer B cannot control Farmer A's shed or device_id (403); Farmer B operating shed_B sends ZERO commands to Farmer A's ESP32.
+    7. Disconnect + reconnect -> ONLINE receives SYNC_STATE with latest cloud actuator state.
+    8. Reassignment clears previous farmer's assigned_device_id; unassign pushes UNASSIGNED + all OFF.
+    """
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    from app.services import db_service
+
+    suffix = uuid.uuid4().hex[:6]
+    dev_id = f"esp32_ws_test_{suffix}"
+    created_users: list[str] = []
+    created_sheds: list[str] = []
+    created_devices: list[str] = [dev_id]
+
+    try:
+        with TestClient(app) as client:
+            # 1. Register Farmer A and Farmer B -> must get distinct shed_ids
+            reg_a = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": f"farmer_a_{suffix}",
+                    "password": "Password@123",
+                    "full_name": "Farmer Alpha",
+                    "phone": f"+9191{int(suffix, 16) % 100000000:08d}",
+                    "farm_name": "Alpha Silk Farm",
+                    "region": "Kolar",
+                },
+            )
+            assert reg_a.status_code == 200, reg_a.text
+            data_a = reg_a.json()
+            farmer_a = data_a["user"]
+            farmer_a_id = farmer_a["id"]
+            shed_a = farmer_a["shed_id"]
+            hdrs_a = {"Authorization": f"Bearer {data_a['access_token']}"}
+            created_users.append(farmer_a_id)
+            created_sheds.append(shed_a)
+
+            reg_b = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": f"farmer_b_{suffix}",
+                    "password": "Password@123",
+                    "full_name": "Farmer Beta",
+                    "phone": f"+9192{int(suffix, 16) % 100000000:08d}",
+                    "farm_name": "Beta Silk Farm",
+                    "region": "Mandya",
+                },
+            )
+            assert reg_b.status_code == 200, reg_b.text
+            data_b = reg_b.json()
+            farmer_b = data_b["user"]
+            farmer_b_id = farmer_b["id"]
+            shed_b = farmer_b["shed_id"]
+            hdrs_b = {"Authorization": f"Bearer {data_b['access_token']}"}
+            created_users.append(farmer_b_id)
+            created_sheds.append(shed_b)
+
+            assert shed_a != shed_b
+            assert shed_a != "shed_01" and shed_b != "shed_01"
+
+            admin_token = create_access_token(data={"sub": "admin", "role": "superadmin"})
+            admin_hdrs = {"Authorization": f"Bearer {admin_token}"}
+
+            # 2a. WebSocket auth gate via bad query param
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/api/v1/iot/ws?device_key=wrong-key") as bad_ws:
+                    bad_ws.receive_json()
+
+            # 2b. WebSocket auth gate via bad device_key in ONLINE frame
+            with client.websocket_connect("/api/v1/iot/ws") as bad_frame_ws:
+                bad_frame_ws.send_json({
+                    "type": "ONLINE",
+                    "device_id": dev_id,
+                    "device_key": "invalid-frame-key",
+                })
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    bad_frame_ws.receive_json()
+                assert exc_info.value.code == 1008
+
+            # 3. Valid ESP32 connect -> ONLINE -> REGISTERED (UNASSIGNED)
+            with client.websocket_connect(f"/api/v1/iot/ws?device_key={settings.DEVICE_API_KEY}") as ws:
+                ws.send_json({
+                    "type": "ONLINE",
+                    "device_id": dev_id,
+                    "mac_address": "AA:BB:CC:11:22:33",
+                    "firmware_version": "v2.5.0",
+                })
+                reg_msg = ws.receive_json()
+                assert reg_msg["type"] == "REGISTERED"
+                assert reg_msg["assigned"] is False
+                assert reg_msg["assignment_status"] == "UNASSIGNED"
+                assert reg_msg["device_id"] == dev_id
+                assert reg_msg["farmer_id"] is None
+                assert reg_msg["shed_id"] is None
+
+                # Ensure device appears in /admin/devices as UNASSIGNED & ws_connected=True, without fake GW devices
+                devs_res = client.get("/api/v1/admin/devices", headers=admin_hdrs)
+                assert devs_res.status_code == 200
+                all_devs = devs_res.json()
+                assert not any(d.get("device_id") == "GW-ESP32-SHED_01" for d in all_devs)
+                matched_dev = next((d for d in all_devs if d.get("device_id") == dev_id), None)
+                assert matched_dev is not None
+                assert matched_dev["ws_connected"] is True
+                assert matched_dev["assignment_status"] == "UNASSIGNED"
+
+                # Unassigned ESP32 MUST NOT receive commands from Farmer A or Farmer B
+                res_unassigned_a = client.post(
+                    f"/api/v1/control/{shed_a}/override",
+                    json={"actuator": "cooler", "state": True},
+                    headers=hdrs_a,
+                )
+                assert res_unassigned_a.status_code == 200
+                res_unassigned_b = client.post(
+                    f"/api/v1/control/{shed_b}/override",
+                    json={"actuator": "heater", "state": True},
+                    headers=hdrs_b,
+                )
+                assert res_unassigned_b.status_code == 200
+
+                # Deterministic FIFO check: PING yields PONG immediately with ZERO SET_STATE frames
+                ws.send_json({"type": "PING"})
+                pong_msg = ws.receive_json()
+                assert pong_msg["type"] == "PONG"
+
+                # 4. Admin assigns ESP32 to Farmer A -> live WS receives ASSIGNED immediately
+                assign_res = client.post(
+                    f"/api/v1/admin/devices/{dev_id}/assign",
+                    json={"farmer_id": farmer_a_id, "shed_id": shed_a},
+                    headers=admin_hdrs,
+                )
+                assert assign_res.status_code == 200, assign_res.text
+                assigned_msg = ws.receive_json()
+                assert assigned_msg["type"] == "ASSIGNED"
+                assert assigned_msg["assigned"] is True
+                assert assigned_msg["assignment_status"] == "ASSIGNED"
+                assert assigned_msg["device_id"] == dev_id
+                assert assigned_msg["farmer_id"] == farmer_a_id
+                assert assigned_msg["shed_id"] == shed_a
+
+                # Check /admin/farmers & /admin/devices & /iot/devices/status & /sheds/{shed_a}/overview
+                farmers_res = client.get("/api/v1/admin/farmers", headers=admin_hdrs)
+                assert farmers_res.status_code == 200
+                farmers_map = {f["id"]: f for f in farmers_res.json()}
+                assert farmers_map[farmer_a_id]["assigned_device_id"] == dev_id
+                assert farmers_map[farmer_a_id]["assigned_device_status"] == "ONLINE"
+                assert farmers_map[farmer_b_id]["assigned_device_id"] is None
+                assert farmers_map[farmer_b_id]["assigned_device_status"] == "UNASSIGNED"
+
+                status_a = client.get("/api/v1/iot/devices/status", headers=hdrs_a)
+                assert status_a.status_code == 200
+                assert status_a.json()["assigned_device_id"] == dev_id
+                assert status_a.json()["device_online"] is True
+
+                status_b = client.get("/api/v1/iot/devices/status", headers=hdrs_b)
+                assert status_b.status_code == 200
+                assert status_b.json()["assigned_device_id"] is None
+                assert status_b.json()["device_online"] is False
+                assert status_b.json()["devices"] == []
+
+                ov_a = client.get(f"/api/v1/sheds/{shed_a}/overview", headers=hdrs_a)
+                assert ov_a.status_code == 200
+                assert ov_a.json()["assigned_device_id"] == dev_id
+                assert ov_a.json()["device_online"] is True
+                assert ov_a.json()["assignment_status"] == "ASSIGNED"
+
+                # 5. Farmer A toggles cooler ON -> WS receives SET_STATE -> sends ACK -> APPLIED
+                ov_cooler = client.post(
+                    f"/api/v1/control/{shed_a}/override",
+                    json={"actuator": "cooler", "state": True},
+                    headers=hdrs_a,
+                )
+                assert ov_cooler.status_code == 200
+                set_state_msg = ws.receive_json()
+                assert set_state_msg["type"] == "SET_STATE"
+                assert set_state_msg["device_id"] == dev_id
+                assert set_state_msg["farmer_id"] == farmer_a_id
+                assert set_state_msg["shed_id"] == shed_a
+                assert set_state_msg["actuators"]["cooler"] is True
+                assert set_state_msg["actuators"]["motor"] is True
+                assert set_state_msg["actuators"]["cooler_motor"] is True
+                assert set_state_msg["actuators"]["heater"] is False
+                cmd_id = set_state_msg.get("command_id")
+                assert cmd_id
+
+                ws.send_json({
+                    "type": "ACK",
+                    "device_id": dev_id,
+                    "command_id": cmd_id,
+                    "status": "APPLIED",
+                    "applied_state": set_state_msg["actuators"],
+                })
+                # Confirm PING roundtrip ensures ACK processing completed
+                ws.send_json({"type": "PING"})
+                assert ws.receive_json()["type"] == "PONG"
+
+                cmd_status = client.get(f"/api/v1/control/commands/status/{cmd_id}", headers=hdrs_a)
+                assert cmd_status.status_code == 200
+                assert cmd_status.json()["status"] == "APPLIED"
+
+                # 6. Farmer B tries to control Farmer A's shed or device_id -> 403 Forbidden
+                forbid_shed = client.post(
+                    f"/api/v1/control/{shed_a}/override",
+                    json={"actuator": "heater", "state": True},
+                    headers=hdrs_b,
+                )
+                assert forbid_shed.status_code == 403
+
+                forbid_cmd = client.post(
+                    "/api/v1/control/commands",
+                    json={
+                        "device_id": dev_id,
+                        "command_type": "SET_ACTUATOR",
+                        "command_payload": {"actuator": "heater", "state": True},
+                    },
+                    headers=hdrs_b,
+                )
+                assert forbid_cmd.status_code == 403
+
+                # Farmer B controlling their OWN shed pushes ZERO commands to Farmer A's ESP32
+                own_b = client.post(
+                    f"/api/v1/control/{shed_b}/override",
+                    json={"actuator": "fan", "state": True},
+                    headers=hdrs_b,
+                )
+                assert own_b.status_code == 200
+
+                ws.send_json({"type": "PING"})
+                assert ws.receive_json()["type"] == "PONG"
+
+            # 7. After disconnect (power cut), device is OFFLINE; Farmer A updates fan -> reconnect gets SYNC_STATE
+            dev_offline = db_service.get_device_by_id(dev_id)
+            assert dev_offline is not None
+            assert dev_offline["ws_connected"] is False
+            assert dev_offline["status"] == "OFFLINE"
+
+            ov_fan = client.post(
+                f"/api/v1/control/{shed_a}/override",
+                json={"actuator": "fan", "state": True},
+                headers=hdrs_a,
+            )
+            assert ov_fan.status_code == 200
+
+            with client.websocket_connect(f"/api/v1/iot/ws?device_key={settings.DEVICE_API_KEY}") as ws_reconnected:
+                ws_reconnected.send_json({
+                    "type": "ONLINE",
+                    "device_id": dev_id,
+                    "mac_address": "AA:BB:CC:11:22:33",
+                    "firmware_version": "v2.5.0",
+                })
+                sync_msg = ws_reconnected.receive_json()
+                assert sync_msg["type"] == "SYNC_STATE"
+                assert sync_msg["assigned"] is True
+                assert sync_msg["device_id"] == dev_id
+                assert sync_msg["farmer_id"] == farmer_a_id
+                assert sync_msg["shed_id"] == shed_a
+                assert sync_msg["actuators"]["cooler"] is True
+                assert sync_msg["actuators"]["cooler_motor"] is True
+                assert sync_msg["actuators"]["fan"] is True
+
+                # 8. Reassign dev_id to Farmer B -> Farmer A loses assigned_device_id; Farmer B gets it
+                reassign_res = client.post(
+                    f"/api/v1/admin/devices/{dev_id}/assign",
+                    json={"farmer_id": farmer_b_id, "shed_id": shed_b},
+                    headers=admin_hdrs,
+                )
+                assert reassign_res.status_code == 200
+                reassigned_msg = ws_reconnected.receive_json()
+                assert reassigned_msg["type"] == "ASSIGNED"
+                assert reassigned_msg["farmer_id"] == farmer_b_id
+                assert reassigned_msg["shed_id"] == shed_b
+
+                farmers_after_reassign = {
+                    f["id"]: f for f in client.get("/api/v1/admin/farmers", headers=admin_hdrs).json()
+                }
+                assert farmers_after_reassign[farmer_a_id]["assigned_device_id"] is None
+                assert farmers_after_reassign[farmer_b_id]["assigned_device_id"] == dev_id
+
+                # Unassign pushes UNASSIGNED + all relays OFF
+                unassign_res = client.post(f"/api/v1/admin/devices/{dev_id}/unassign", headers=admin_hdrs)
+                assert unassign_res.status_code == 200
+                unassigned_msg = ws_reconnected.receive_json()
+                assert unassigned_msg["type"] == "UNASSIGNED"
+                assert unassigned_msg["assigned"] is False
+                assert unassigned_msg["assignment_status"] == "UNASSIGNED"
+                assert unassigned_msg["actuators"]["cooler"] is False
+                assert unassigned_msg["actuators"]["cooler_motor"] is False
+                assert unassigned_msg["actuators"]["fan"] is False
+                assert unassigned_msg["actuators"]["heater"] is False
+                assert unassigned_msg["actuators"]["light"] is False
+    finally:
+        _cleanup_test_entities(created_users, created_sheds, created_devices)
+
+
+def test_iot_push_hub_deduplication_and_watcher_safety():
+    """Verify IoTPushHub deduplicates identical rapid states while honoring distinct command IDs."""
+    from app.services.iot_push_hub import IoTPushHub
+    from app.services import db_service
+
+    hub = IoTPushHub()
+    dev_id = f"esp32_dedup_{uuid.uuid4().hex[:6]}"
+    shed_id = f"shed_dedup_{uuid.uuid4().hex[:6]}"
+    farmer_id = "usr_001"
+    sent_messages: list[dict] = []
+
+    class DummyWS:
+        async def send_json(self, payload: dict) -> None:
+            sent_messages.append(payload)
+
+    db_service.register_device(
+        device_id=dev_id,
+        shed_id=shed_id,
+        assigned_farmer_id=farmer_id,
+        assigned_farmer_name="Ramesh Gowda",
+        assignment_status="ASSIGNED",
+    )
+    try:
+        hub.register_connection(device_id=dev_id, websocket=DummyWS(), loop=None)  # type: ignore[arg-type]
+        scheduled: list[dict] = []
+        hub._schedule_send = lambda conn, payload: scheduled.append(payload) or True  # type: ignore[method-assign]
+
+        p1 = hub.build_set_state_payload(
+            device_id=dev_id,
+            farmer_id=farmer_id,
+            shed_id=shed_id,
+            state={"actuators": {"cooler": True}},
+            cmd_id="cmd_1",
+        )
+        assert hub.push_to_device_sync(dev_id, p1, target_farmer_id=farmer_id, target_shed_id=shed_id) is True
+        # Duplicate cmd_id is dropped
+        assert hub.push_to_device_sync(dev_id, p1, target_farmer_id=farmer_id, target_shed_id=shed_id) is False
+
+        # Watcher push with NO cmd_id and identical state within 2s is deduplicated
+        p_watcher = hub.build_set_state_payload(
+            device_id=dev_id,
+            farmer_id=farmer_id,
+            shed_id=shed_id,
+            state={"actuators": {"cooler": True}},
+            cmd_id=None,
+        )
+        assert hub.push_to_device_sync(dev_id, p_watcher, target_farmer_id=farmer_id, target_shed_id=shed_id) is False
+
+        # Distinct cmd_id is honored
+        p2 = hub.build_set_state_payload(
+            device_id=dev_id,
+            farmer_id=farmer_id,
+            shed_id=shed_id,
+            state={"actuators": {"cooler": True}},
+            cmd_id="cmd_2",
+        )
+        assert hub.push_to_device_sync(dev_id, p2, target_farmer_id=farmer_id, target_shed_id=shed_id) is True
+
+        # State diff even without cmd_id is honored
+        p3 = hub.build_set_state_payload(
+            device_id=dev_id,
+            farmer_id=farmer_id,
+            shed_id=shed_id,
+            state={"actuators": {"heater": True}},
+            cmd_id=None,
+        )
+        assert hub.push_to_device_sync(dev_id, p3, target_farmer_id=farmer_id, target_shed_id=shed_id) is True
+
+        # Wrong farmer_id is strictly blocked
+        assert hub.push_to_device_sync(dev_id, p3, target_farmer_id="other_farmer", target_shed_id=shed_id) is False
+
+        assert len(scheduled) == 3
+    finally:
+        _cleanup_test_entities([], [], [dev_id])

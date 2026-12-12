@@ -1,9 +1,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
-#include <WiFiClient.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
+#include <WebServer.h>
+#include <WebSocketsClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
@@ -29,10 +28,13 @@
 #  define SETU_API_BASE_URL ""
 #endif
 #ifndef SETU_SHED_ID
-#  define SETU_SHED_ID "shed_01"
+#  define SETU_SHED_ID ""
 #endif
 #ifndef SETU_DEVICE_KEY
 #  define SETU_DEVICE_KEY ""
+#endif
+#ifndef SETU_DEFAULT_DEV_KEY
+#  define SETU_DEFAULT_DEV_KEY "setu-iot-device-key-2026"
 #endif
 
 // ============================================================================
@@ -66,6 +68,7 @@ struct DeviceConfig {
     String apiBase;
     String shedId;
     String deviceKey;
+    String deviceIdOverride;
     bool relayActiveLow = false;
 };
 
@@ -73,6 +76,9 @@ static Preferences g_prefs;
 static DeviceConfig g_cfg;
 static ActuatorState g_actuators;
 static SensorReading g_sensors;
+
+static WebSocketsClient g_ws;
+static WebServer g_webServer(80);
 
 static DHT g_dht(PIN_DHT22, DHT22);
 static Adafruit_SHT31 g_sht31 = Adafruit_SHT31();
@@ -86,26 +92,48 @@ static uint8_t g_bh1750Addr = 0x23;
 static char g_serialBuf[SERIAL_LINE_MAX_LEN];
 static size_t g_serialLen = 0;
 
+static String g_hardwareMac;
+static String g_defaultDeviceId;
+
+static bool g_assigned = false;
+static String g_assignedFarmerId;
+
+static bool g_wsInitialized = false;
+static bool g_wsConnected = false;
+static bool g_wsNeedsReinit = false;
+static bool g_wsFirstTelemSent = false;
+static uint32_t g_lastWsTelemMs = 0;
+static float g_lastWsTemp = NAN;
+static float g_lastWsHum = NAN;
+static float g_lastWsAqi = NAN;
+static float g_lastWsLux = NAN;
+
+static bool g_apActive = false;
+static bool g_webServerStarted = false;
+static uint32_t g_pendingWifiApplyAtMs = 0;
+static uint32_t g_wifiDisconnectedSinceMs = 0;
+
 static uint32_t g_seqNum = 0;
 static uint32_t g_lastSensorMs = 0;
 static uint32_t g_lastSerialTelemMs = 0;
-static uint32_t g_lastHttpPollMs = 0;
-static uint32_t g_lastHttpPostMs = 0;
 static uint32_t g_lastWifiAttemptMs = 0;
 static uint32_t g_ledFlashUntilMs = 0;
 static uint32_t g_lastInterlockMs = 0;
 static bool g_ledState = false;
 static bool g_wifiConnectedPrev = false;
-static int g_lastPollErrorCode = 0;
-static int g_lastPostErrorCode = 0;
 
 // Non-blocking relay self-test state machine
 static uint8_t g_testStep = 0;
 static uint32_t g_testStepStartMs = 0;
 static constexpr uint32_t TEST_STEP_DURATION_MS = 650;
 
+// Forward declarations
+void triggerWifiReconnect();
+void startSoftApPortal(bool apOnly);
+void stopSoftApPortal();
+
 // ============================================================================
-// Utility & Hardware Helpers
+// Utility & Hardware Identity Helpers
 // ============================================================================
 
 inline uint8_t relayLevel(bool on) {
@@ -125,19 +153,105 @@ void triggerLedPulse(uint32_t durationMs = 120) {
     digitalWrite(PIN_STATUS_LED, HIGH);
 }
 
+void initHardwareIdentity() {
+    const uint64_t efuseMac = ESP.getEfuseMac();
+    uint8_t mac[6];
+    for (int i = 0; i < 6; ++i) {
+        mac[i] = static_cast<uint8_t>((efuseMac >> (8 * i)) & 0xFFU);
+    }
+
+    char macBuf[18];
+    snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    g_hardwareMac = String(macBuf);
+
+    char idBuf[20];
+    snprintf(idBuf, sizeof(idBuf), "ESP32-%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    g_defaultDeviceId = String(idBuf);
+}
+
+String buildDeviceId() {
+    if (g_cfg.deviceIdOverride.length() > 0) {
+        return g_cfg.deviceIdOverride;
+    }
+    return g_defaultDeviceId;
+}
+
 String normalizeApiBase(String url) {
     url.trim();
     while (url.endsWith("/")) {
         url.remove(url.length() - 1);
     }
-    if (url.endsWith("/api/v1")) {
+    if (url.endsWith("/api/v1/iot/ws")) {
+        url.remove(url.length() - 15);
+    } else if (url.endsWith("/api/v1")) {
         url.remove(url.length() - 7);
+    }
+    while (url.endsWith("/")) {
+        url.remove(url.length() - 1);
     }
     return url;
 }
 
-String buildDeviceId() {
-    return String("esp32_") + g_cfg.shedId;
+bool parseWsEndpoint(const String& baseUrl, bool& outUseSsl, String& outHost, uint16_t& outPort, String& outPath) {
+    String url = normalizeApiBase(baseUrl);
+    if (url.length() == 0) {
+        return false;
+    }
+
+    String lower = url;
+    lower.toLowerCase();
+
+    String rest;
+    if (lower.startsWith("https://")) {
+        outUseSsl = true;
+        outPort = 443;
+        rest = url.substring(8);
+    } else if (lower.startsWith("wss://")) {
+        outUseSsl = true;
+        outPort = 443;
+        rest = url.substring(6);
+    } else if (lower.startsWith("http://")) {
+        outUseSsl = false;
+        outPort = 80;
+        rest = url.substring(7);
+    } else if (lower.startsWith("ws://")) {
+        outUseSsl = false;
+        outPort = 80;
+        rest = url.substring(5);
+    } else {
+        const bool looksLocal = lower.startsWith("localhost") || isDigit(static_cast<unsigned char>(lower[0]));
+        outUseSsl = !looksLocal;
+        outPort = outUseSsl ? 443 : 80;
+        rest = url;
+    }
+
+    String hostPort = rest;
+    String basePath = "";
+    const int slashIdx = rest.indexOf('/');
+    if (slashIdx >= 0) {
+        hostPort = rest.substring(0, slashIdx);
+        basePath = rest.substring(slashIdx);
+        while (basePath.endsWith("/")) {
+            basePath.remove(basePath.length() - 1);
+        }
+    }
+
+    const int colonIdx = hostPort.lastIndexOf(':');
+    if (colonIdx > 0) {
+        const String portStr = hostPort.substring(colonIdx + 1);
+        const long parsedPort = portStr.toInt();
+        if (parsedPort > 0 && parsedPort <= 65535) {
+            outPort = static_cast<uint16_t>(parsedPort);
+            hostPort = hostPort.substring(0, colonIdx);
+        }
+    }
+
+    hostPort.trim();
+    outHost = hostPort;
+    outPath = basePath + WS_ENDPOINT_PATH;
+    return outHost.length() > 0;
 }
 
 bool isPlaceholderValue(const String& v) {
@@ -145,6 +259,23 @@ bool isPlaceholderValue(const String& v) {
            v == "YOUR_WIFI_SSID" ||
            v == "YOUR_WIFI_PASSWORD" ||
            v == "REPLACE_WITH_WIFI_SSID";
+}
+
+String htmlEscape(const String& input) {
+    String out;
+    out.reserve(input.length() + 16);
+    for (size_t i = 0; i < input.length(); ++i) {
+        const char c = input[i];
+        switch (c) {
+            case '&': out += F("&amp;"); break;
+            case '<': out += F("&lt;"); break;
+            case '>': out += F("&gt;"); break;
+            case '"': out += F("&quot;"); break;
+            case '\'': out += F("&#39;"); break;
+            default: out += c; break;
+        }
+    }
+    return out;
 }
 
 // ============================================================================
@@ -240,6 +371,36 @@ bool applyActuatorState(ActuatorState next, const char* sourceTag, bool* outInte
     return changed;
 }
 
+ActuatorState extractActuatorStateFromJson(JsonObjectConst src, const ActuatorState& base) {
+    ActuatorState next = base;
+    if (src["cooler"].is<bool>()) {
+        next.cooler = src["cooler"].as<bool>();
+    } else if (src["cooler_motor"].is<bool>()) {
+        next.cooler = src["cooler_motor"].as<bool>();
+    } else if (src["motor"].is<bool>()) {
+        next.cooler = src["motor"].as<bool>();
+    }
+    if (src["fan"].is<bool>()) {
+        next.fan = src["fan"].as<bool>();
+    }
+    if (src["heater"].is<bool>()) {
+        next.heater = src["heater"].as<bool>();
+    }
+
+    const bool hasLightBool = src["light"].is<bool>();
+    const bool hasBrightness = src["light_brightness"].is<int>() || src["light_brightness"].is<float>();
+    if (hasLightBool) {
+        next.light = src["light"].as<bool>();
+    }
+    if (hasBrightness) {
+        next.lightBrightness = static_cast<int>(roundf(src["light_brightness"].as<float>()));
+        if (!hasLightBool) {
+            next.light = (next.lightBrightness > 0);
+        }
+    }
+    return next;
+}
+
 bool setSingleActuator(
     const String& rawName,
     bool state,
@@ -305,23 +466,41 @@ bool setSingleActuator(
 
 void loadConfigFromNvs() {
     g_prefs.begin(NVS_NAMESPACE, true);
-    String nvsSsid = g_prefs.getString("wifi_ssid", "");
-    String nvsPass = g_prefs.getString("wifi_pass", "");
-    String nvsApi  = g_prefs.getString("api_base", "");
-    String nvsShed = g_prefs.getString("shed_id", "");
-    String nvsKey  = g_prefs.getString("device_key", "");
+    String nvsSsid  = g_prefs.getString("wifi_ssid", "");
+    String nvsPass  = g_prefs.getString("wifi_pass", "");
+    String nvsApi   = g_prefs.getString("api_base", "");
+    String nvsShed  = g_prefs.getString("shed_id", "");
+    String nvsKey   = g_prefs.getString("device_key", "");
+    String nvsDevId = g_prefs.getString("device_id", "");
     g_cfg.relayActiveLow = g_prefs.getBool("active_low", false);
     g_prefs.end();
 
-    g_cfg.wifiSsid  = !isPlaceholderValue(nvsSsid) ? nvsSsid : String(SETU_WIFI_SSID);
-    g_cfg.wifiPass  = (nvsPass.length() > 0 || !isPlaceholderValue(nvsSsid)) ? nvsPass : String(SETU_WIFI_PASSWORD);
-    g_cfg.apiBase   = normalizeApiBase(nvsApi.length() > 0 ? nvsApi : String(SETU_API_BASE_URL));
-    g_cfg.shedId    = nvsShed.length() > 0 ? nvsShed : String(SETU_SHED_ID);
-    g_cfg.deviceKey = nvsKey.length() > 0 ? nvsKey : String(SETU_DEVICE_KEY);
+    g_cfg.wifiSsid = !isPlaceholderValue(nvsSsid) ? nvsSsid : String(SETU_WIFI_SSID);
+    g_cfg.wifiPass = (nvsPass.length() > 0 || !isPlaceholderValue(nvsSsid)) ? nvsPass : String(SETU_WIFI_PASSWORD);
 
-    if (g_cfg.shedId.length() == 0) {
-        g_cfg.shedId = "shed_01";
+    String apiFallback = String(SETU_API_BASE_URL);
+    if (apiFallback.length() == 0) {
+        apiFallback = DEFAULT_API_BASE_URL;
     }
+    g_cfg.apiBase = normalizeApiBase(nvsApi.length() > 0 ? nvsApi : apiFallback);
+    if (g_cfg.apiBase.length() == 0) {
+        g_cfg.apiBase = DEFAULT_API_BASE_URL;
+    }
+
+    g_cfg.shedId = nvsShed.length() > 0 ? nvsShed : String(SETU_SHED_ID);
+
+    String keyFallback = String(SETU_DEVICE_KEY);
+    if (keyFallback.length() == 0) {
+        keyFallback = SETU_DEFAULT_DEV_KEY;
+    }
+    g_cfg.deviceKey = nvsKey.length() > 0 ? nvsKey : keyFallback;
+
+    nvsDevId.trim();
+    g_cfg.deviceIdOverride = nvsDevId;
+
+    // Cloud remains authoritative on boot after any power cut: start unassigned & OFF.
+    g_assigned = false;
+    g_assignedFarmerId = "";
 }
 
 void saveStringPref(const char* key, const String& value) {
@@ -334,6 +513,30 @@ void saveBoolPref(const char* key, bool value) {
     g_prefs.begin(NVS_NAMESPACE, false);
     g_prefs.putBool(key, value);
     g_prefs.end();
+}
+
+void persistAssignmentHints(const String& farmerId, const String& shedId) {
+    g_prefs.begin(NVS_NAMESPACE, false);
+    if (g_prefs.getString("farmer_id", "") != farmerId) {
+        g_prefs.putString("farmer_id", farmerId);
+    }
+    if (g_prefs.getString("shed_id", "") != shedId) {
+        g_prefs.putString("shed_id", shedId);
+    }
+    g_prefs.end();
+}
+
+void clearCloudAssignment(const char* sourceTag, const char* logLine) {
+    g_assigned = false;
+    g_assignedFarmerId = "";
+    g_cfg.shedId = "";
+    persistAssignmentHints("", "");
+
+    ActuatorState offState;
+    applyActuatorState(offState, sourceTag);
+    if (logLine != nullptr && logLine[0] != '\0') {
+        Serial.println(logLine);
+    }
 }
 
 // ============================================================================
@@ -428,8 +631,6 @@ void pollSensors() {
     }
 
     // 4. Analog MQ-135 (GPIO 34) & LDR (GPIO 35)
-    // Only trust analog rails when not floating/railed near 0 or 4095 AND digital bus/DHT confirms a wired harness,
-    // or within valid sensor divider window (300..3850 ADC counts).
     uint16_t mqRaw = readAdcAveraged(PIN_MQ135_ADC);
     if ((next.sht31Ok || next.dhtOk || next.bh1750Ok) && mqRaw >= 200 && mqRaw <= 3950) {
         next.mq135Ok = true;
@@ -448,7 +649,7 @@ void pollSensors() {
 }
 
 // ============================================================================
-// Structured JSON Serialization (USB Serial & HTTP)
+// Structured JSON Serialization (USB Serial & Cloud WebSocket)
 // ============================================================================
 
 void populateActuatorsJson(JsonObject obj) {
@@ -485,6 +686,11 @@ void emitSerialTelemetry() {
     doc["type"] = "telemetry";
     doc["shed_id"] = g_cfg.shedId;
     doc["device_id"] = buildDeviceId();
+    doc["mac_address"] = g_hardwareMac;
+    doc["assigned"] = g_assigned;
+    if (g_assignedFarmerId.length() > 0) {
+        doc["farmer_id"] = g_assignedFarmerId;
+    }
     doc["seq"] = g_seqNum;
     doc["sensors_connected"] = g_sensors.sensorsConnected;
     doc["dht_ok"] = g_sensors.dhtOk;
@@ -497,6 +703,7 @@ void emitSerialTelemetry() {
     doc["air_quality"] = roundf(g_sensors.airQuality * 10.0f) / 10.0f;
     doc["light_lux"] = roundf(g_sensors.lightLux * 10.0f) / 10.0f;
     doc["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
+    doc["ws_connected"] = g_wsConnected;
     doc["relay_active_low"] = g_cfg.relayActiveLow;
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["uptime_ms"] = millis();
@@ -514,6 +721,7 @@ void emitSerialTelemetry() {
 
 void printHelp() {
     Serial.println(F("# === Setu ESP32 Hardware Controller (115200 baud) ==="));
+    Serial.printf("# Device ID: %s | MAC: %s\n", buildDeviceId().c_str(), g_hardwareMac.c_str());
     Serial.println(F("# Outputs: Cooler=GPIO26 + Motor=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightRelay=GPIO32 | LightPWM=GPIO33"));
     Serial.println(F("# Sensors: DHT22=GPIO4 | I2C(SHT31/BH1750)=SDA21/SCL22 | MQ135=GPIO34 | LDR=GPIO35 | LED=GPIO2"));
     Serial.println(F("# Human Commands:"));
@@ -527,21 +735,31 @@ void printHelp() {
     Serial.println(F("#   STATUS                        (Prints state & emits telemetry JSON)"));
     Serial.println(F("#   ACTIVE_LOW 1 | ACTIVE_LOW 0   (1=Active-LOW optocoupler, 0=Active-HIGH; saved in NVS)"));
     Serial.println(F("#   SET_WIFI <ssid> <pass>        (Save Wi-Fi in NVS and connect)"));
-    Serial.println(F("#   SET_API <base_url>            (Save API base URL in NVS, e.g. https://host)"));
-    Serial.println(F("#   SET_SHED <shed_id>            (Save shed ID in NVS, default shed_01)"));
+    Serial.println(F("#   SET_API <base_url>            (Save API base URL in NVS, e.g. https://setu-8vh9.onrender.com)"));
     Serial.println(F("#   SET_KEY <device_key>          (Save X-Device-Key in NVS)"));
-    Serial.println(F("#   CLEAR_WIFI                    (Erase saved Wi-Fi credentials in NVS)"));
+    Serial.println(F("#   SET_SHED <shed_id>            (Optional offline USB shed ID in NVS)"));
+    Serial.println(F("#   SET_DEVICE_ID <id|AUTO>       (Override Device ID or AUTO for eFuse MAC)"));
+    Serial.println(F("#   START_AP | STOP_AP            (Start/stop SoftAP 'Setu-ESP32-Setup' at 192.168.4.1)"));
+    Serial.println(F("#   CLEAR_WIFI                    (Erase saved Wi-Fi credentials & start SoftAP setup)"));
     Serial.println(F("#   HELP                          (Show this help)"));
 }
 
 void printStatus() {
+    const char* wifiStatus = (WiFi.status() == WL_CONNECTED)
+        ? "CONNECTED"
+        : (g_apActive ? "AP_SETUP" : (isPlaceholderValue(g_cfg.wifiSsid) ? "UNCONFIGURED" : "DISCONNECTED"));
     Serial.printf(
-        "# STATUS | fw=%s | shed=%s | active_low=%d | wifi=%s (%s) | api=%s\n",
+        "# STATUS | fw=%s | device=%s | mac=%s | assigned=%d | farmer=%s | shed=%s | active_low=%d | wifi=%s (%s) | ws=%s | api=%s\n",
         FIRMWARE_VERSION,
-        g_cfg.shedId.c_str(),
+        buildDeviceId().c_str(),
+        g_hardwareMac.c_str(),
+        g_assigned ? 1 : 0,
+        g_assignedFarmerId.length() > 0 ? g_assignedFarmerId.c_str() : "-",
+        g_cfg.shedId.length() > 0 ? g_cfg.shedId.c_str() : "-",
         g_cfg.relayActiveLow ? 1 : 0,
-        (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : (isPlaceholderValue(g_cfg.wifiSsid) ? "UNCONFIGURED" : "DISCONNECTED"),
-        (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : "-",
+        wifiStatus,
+        (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : (g_apActive ? "192.168.4.1" : "-"),
+        g_wsConnected ? "CONNECTED" : "DISCONNECTED",
         g_cfg.apiBase.length() > 0 ? g_cfg.apiBase.c_str() : "-"
     );
     Serial.printf(
@@ -631,21 +849,7 @@ void handleJsonCommand(const char* line) {
             ? doc["actuators"].as<JsonObject>()
             : doc.as<JsonObject>();
 
-        ActuatorState next = g_actuators;
-        if (src["cooler"].is<bool>()) next.cooler = src["cooler"].as<bool>();
-        if (src["fan"].is<bool>()) next.fan = src["fan"].as<bool>();
-        if (src["heater"].is<bool>()) next.heater = src["heater"].as<bool>();
-
-        const bool hasLightBool = src["light"].is<bool>();
-        const bool hasBrightness = src["light_brightness"].is<int>();
-        if (hasLightBool) next.light = src["light"].as<bool>();
-        if (hasBrightness) {
-            next.lightBrightness = src["light_brightness"].as<int>();
-            if (!hasLightBool) {
-                next.light = (next.lightBrightness > 0);
-            }
-        }
-
+        ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
         bool interlock = false;
         applyActuatorState(next, "serial_json", &interlock);
         emitAck("SET_STATE", true, interlock, nullptr, cmdId);
@@ -653,8 +857,8 @@ void handleJsonCommand(const char* line) {
         g_testStep = 0;
         String actuator = doc["actuator"] | "";
         bool state = doc["state"] | false;
-        bool hasVal = doc["value"].is<int>();
-        int value = hasVal ? doc["value"].as<int>() : 0;
+        bool hasVal = doc["value"].is<int>() || doc["value"].is<float>();
+        int value = hasVal ? static_cast<int>(roundf(doc["value"].as<float>())) : 0;
 
         bool interlock = false;
         bool ok = setSingleActuator(actuator, state, value, hasVal, "serial_json", &interlock);
@@ -703,8 +907,6 @@ bool extractTwoArgs(const String& rest, String& arg1, String& arg2) {
     return arg1.length() > 0;
 }
 
-void triggerWifiReconnect();
-
 void handleTextCommand(const String& rawLine) {
     String upper = rawLine;
     upper.trim();
@@ -749,7 +951,7 @@ void handleTextCommand(const String& rawLine) {
         arg.trim();
         bool isDigits = arg.length() > 0;
         for (size_t i = 0; i < arg.length(); ++i) {
-            if (!isDigit(arg[i])) isDigits = false;
+            if (!isDigit(static_cast<unsigned char>(arg[i]))) isDigits = false;
         }
         if (isDigits) {
             int pct = constrain(arg.toInt(), 0, 100);
@@ -783,6 +985,7 @@ void handleTextCommand(const String& rawLine) {
             saveStringPref("wifi_ssid", ssid);
             saveStringPref("wifi_pass", pass);
             Serial.printf("# [CONFIG] Wi-Fi SSID '%s' saved to NVS\n", ssid.c_str());
+            stopSoftApPortal();
             triggerWifiReconnect();
             emitAck("SET_WIFI", true, false);
         } else {
@@ -790,8 +993,12 @@ void handleTextCommand(const String& rawLine) {
         }
     } else if (upper.startsWith("SET_API ")) {
         String api = normalizeApiBase(rawLine.substring(8));
+        if (api.length() == 0) {
+            api = DEFAULT_API_BASE_URL;
+        }
         g_cfg.apiBase = api;
         saveStringPref("api_base", api);
+        g_wsNeedsReinit = true;
         Serial.printf("# [CONFIG] API base '%s' saved to NVS\n", api.c_str());
         emitAck("SET_API", true, false);
     } else if (upper.startsWith("SET_SHED ")) {
@@ -810,15 +1017,43 @@ void handleTextCommand(const String& rawLine) {
         key.trim();
         g_cfg.deviceKey = key;
         saveStringPref("device_key", key);
+        g_wsNeedsReinit = true;
         Serial.println(F("# [CONFIG] Device key saved to NVS"));
         emitAck("SET_KEY", true, false);
+    } else if (upper.startsWith("SET_DEVICE_ID ")) {
+        String idArg = rawLine.substring(14);
+        idArg.trim();
+        String idUpper = idArg;
+        idUpper.toUpperCase();
+        if (idUpper == "AUTO" || idArg.length() == 0) {
+            g_cfg.deviceIdOverride = "";
+            saveStringPref("device_id", "");
+        } else {
+            g_cfg.deviceIdOverride = idArg;
+            saveStringPref("device_id", idArg);
+        }
+        g_wsNeedsReinit = true;
+        Serial.printf("# [CONFIG] Active Device ID = '%s'\n", buildDeviceId().c_str());
+        emitAck("SET_DEVICE_ID", true, false);
+    } else if (upper == "START_AP") {
+        startSoftApPortal(isPlaceholderValue(g_cfg.wifiSsid));
+        emitAck("START_AP", true, false);
+    } else if (upper == "STOP_AP") {
+        stopSoftApPortal();
+        if (!isPlaceholderValue(g_cfg.wifiSsid)) {
+            triggerWifiReconnect();
+        }
+        emitAck("STOP_AP", true, false);
     } else if (upper == "CLEAR_WIFI") {
         g_cfg.wifiSsid = "";
         g_cfg.wifiPass = "";
         saveStringPref("wifi_ssid", "");
         saveStringPref("wifi_pass", "");
         WiFi.disconnect(true);
+        g_wifiConnectedPrev = false;
+        g_wsNeedsReinit = true;
         Serial.println(F("# [CONFIG] Wi-Fi credentials cleared from NVS"));
+        startSoftApPortal(true);
         emitAck("CLEAR_WIFI", true, false);
     } else {
         Serial.printf("# [WARN] Unknown command '%s'. Type HELP.\n", rawLine.c_str());
@@ -852,14 +1087,163 @@ void pollSerialCommands() {
 }
 
 // ============================================================================
-// Channel 2: Non-Blocking Wi-Fi + HTTP REST Polling
+// Channel 2A: SoftAP Provisioning Portal ("Setu-ESP32-Setup" at 192.168.4.1)
+// ============================================================================
+
+void handleApRoot() {
+    String html;
+    html.reserve(2200);
+    html += F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+              "<title>Setu ESP32 Setup</title>"
+              "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:24px auto;padding:0 16px;background:#f5f7f6;color:#1b2620}"
+              ".card{background:#fff;border-radius:12px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.08)}"
+              "h2{margin:0 0 8px;font-size:1.25rem;color:#14532d}p{margin:0 0 14px;font-size:.9rem;color:#475569}"
+              ".meta{background:#f1f5f9;padding:10px;border-radius:8px;font-size:.82rem;margin-bottom:14px;line-height:1.5}"
+              "label{display:block;font-size:.85rem;font-weight:600;margin:10px 0 4px}"
+              "input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem}"
+              "button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:8px;background:#15803d;color:#fff;font-size:1rem;font-weight:600;cursor:pointer}"
+              "</style></head><body><div class='card'>"
+              "<h2>Setu / SeriCare ESP32 Setup</h2>"
+              "<p>Configure Wi-Fi and Cloud Backend for direct WebSocket Push.</p>"
+              "<div class='meta'><b>Device ID:</b> ");
+    html += htmlEscape(buildDeviceId());
+    html += F("<br><b>MAC:</b> ");
+    html += htmlEscape(g_hardwareMac);
+    html += F("<br><b>Firmware:</b> ");
+    html += F(FIRMWARE_VERSION);
+    html += F("</div><form method='POST' action='/save'>"
+              "<label for='ssid'>Wi-Fi SSID</label>"
+              "<input id='ssid' name='ssid' required value='");
+    html += htmlEscape(g_cfg.wifiSsid);
+    html += F("' placeholder='Enter 2.4 GHz Wi-Fi name'>"
+              "<label for='pass'>Wi-Fi Password</label>"
+              "<input id='pass' name='pass' type='password' placeholder='Leave blank for open Wi-Fi'>"
+              "<label for='api_base'>Backend URL</label>"
+              "<input id='api_base' name='api_base' required value='");
+    html += htmlEscape(g_cfg.apiBase);
+    html += F("' placeholder='https://setu-8vh9.onrender.com'>"
+              "<label for='dev_key'>Device Key (Optional)</label>"
+              "<input id='dev_key' name='dev_key' type='password' placeholder='Leave blank to keep existing key'>"
+              "<button type='submit'>Save &amp; Connect</button>"
+              "</form></div></body></html>");
+    g_webServer.send(200, "text/html", html);
+}
+
+void handleApSave() {
+    String ssid = g_webServer.arg("ssid");
+    String pass = g_webServer.arg("pass");
+    String api  = normalizeApiBase(g_webServer.arg("api_base"));
+    String key  = g_webServer.arg("dev_key");
+
+    ssid.trim();
+    key.trim();
+    if (api.length() == 0) {
+        api = DEFAULT_API_BASE_URL;
+    }
+
+    if (ssid.length() == 0) {
+        g_webServer.send(400, "text/html",
+                         F("<html><body><h3>Wi-Fi SSID cannot be empty.</h3><a href='/'>Go Back</a></body></html>"));
+        return;
+    }
+
+    g_cfg.wifiSsid = ssid;
+    g_cfg.wifiPass = pass;
+    g_cfg.apiBase  = api;
+    saveStringPref("wifi_ssid", ssid);
+    saveStringPref("wifi_pass", pass);
+    saveStringPref("api_base", api);
+
+    if (key.length() > 0) {
+        g_cfg.deviceKey = key;
+        saveStringPref("device_key", key);
+    }
+    g_wsNeedsReinit = true;
+
+    String resp;
+    resp.reserve(512);
+    resp += F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+              "<title>Saved</title><style>body{font-family:system-ui,sans-serif;max-width:420px;margin:32px auto;padding:0 16px}</style></head><body>"
+              "<h3>Settings Saved</h3><p>Connecting to Wi-Fi <b>");
+    resp += htmlEscape(ssid);
+    resp += F("</b> and WebSocket cloud <b>");
+    resp += htmlEscape(api);
+    resp += F("</b>.</p><p>Device ID: <code>");
+    resp += htmlEscape(buildDeviceId());
+    resp += F("</code></p><p>Register or assign this Device ID in the Setu Admin Dashboard.</p></body></html>");
+    g_webServer.send(200, "text/html", resp);
+
+    Serial.printf("# [AP] Saved Wi-Fi '%s' & API '%s' via 192.168.4.1; connecting...\n", ssid.c_str(), api.c_str());
+    g_pendingWifiApplyAtMs = millis() + 800;
+}
+
+void handleApStatus() {
+    JsonDocument doc;
+    doc["device_id"] = buildDeviceId();
+    doc["mac_address"] = g_hardwareMac;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["wifi_ssid"] = g_cfg.wifiSsid;
+    doc["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
+    doc["ws_connected"] = g_wsConnected;
+    doc["assigned"] = g_assigned;
+    doc["farmer_id"] = g_assignedFarmerId;
+    doc["shed_id"] = g_cfg.shedId;
+    doc["api_base"] = g_cfg.apiBase;
+
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+}
+
+void handleApNotFound() {
+    g_webServer.sendHeader("Location", "http://192.168.4.1/", true);
+    g_webServer.send(302, "text/plain", "");
+}
+
+void startSoftApPortal(bool apOnly) {
+    if (!g_apActive) {
+        WiFi.mode(apOnly ? WIFI_AP : WIFI_AP_STA);
+        WiFi.softAP(SOFTAP_SSID);
+        delay(50);
+        WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+
+        if (!g_webServerStarted) {
+            g_webServer.on("/", HTTP_GET, handleApRoot);
+            g_webServer.on("/save", HTTP_POST, handleApSave);
+            g_webServer.on("/status", HTTP_GET, handleApStatus);
+            g_webServer.onNotFound(handleApNotFound);
+            g_webServer.begin();
+            g_webServerStarted = true;
+        }
+        g_apActive = true;
+        Serial.printf("# [AP] SoftAP '%s' started -> open http://%s (or use USB Serial SET_WIFI)\n",
+                      SOFTAP_SSID, WiFi.softAPIP().toString().c_str());
+    }
+}
+
+void stopSoftApPortal() {
+    if (!g_apActive) {
+        return;
+    }
+    if (g_webServerStarted) {
+        g_webServer.stop();
+        g_webServerStarted = false;
+    }
+    WiFi.softAPdisconnect(true);
+    g_apActive = false;
+    Serial.println(F("# [AP] SoftAP stopped."));
+}
+
+// ============================================================================
+// Channel 2B: Non-Blocking Wi-Fi + Direct Cloud WebSocket Push
 // ============================================================================
 
 void triggerWifiReconnect() {
     if (isPlaceholderValue(g_cfg.wifiSsid)) {
         return;
     }
-    WiFi.mode(WIFI_STA);
+    WiFi.mode(g_apActive ? WIFI_AP_STA : WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.disconnect(false);
     WiFi.begin(g_cfg.wifiSsid.c_str(), g_cfg.wifiPass.c_str());
@@ -867,145 +1251,394 @@ void triggerWifiReconnect() {
     Serial.printf("# [WIFI] Connecting to '%s'...\n", g_cfg.wifiSsid.c_str());
 }
 
-void maintainWifi() {
-    if (isPlaceholderValue(g_cfg.wifiSsid)) {
+void disconnectWebSocket() {
+    if (g_wsInitialized || g_wsConnected) {
+        g_ws.disconnect();
+        g_wsConnected = false;
+        g_wsInitialized = false;
+    }
+}
+
+void sendWsOnlinePacket() {
+    JsonDocument doc;
+    doc["type"] = "ONLINE";
+    doc["device_id"] = buildDeviceId();
+    doc["mac_address"] = g_hardwareMac;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["ip_address"] = WiFi.localIP().toString();
+    doc["device_key"] = g_cfg.deviceKey;
+
+    String out;
+    serializeJson(doc, out);
+    g_ws.sendTXT(out);
+    Serial.printf("# [WS] Sent ONLINE packet (device_id=%s, mac=%s, ip=%s)\n",
+                  buildDeviceId().c_str(), g_hardwareMac.c_str(), WiFi.localIP().toString().c_str());
+}
+
+void sendWsAck(
+    const char* cmdId,
+    const char* cmdName,
+    bool ok,
+    const char* statusStr,
+    bool interlockTriggered,
+    const char* errorMessage = nullptr
+) {
+    if (!g_wsConnected) {
         return;
     }
+    JsonDocument doc;
+    doc["type"] = "ACK";
+    if (cmdId != nullptr && cmdId[0] != '\0') {
+        doc["cmd_id"] = cmdId;
+    }
+    if (cmdName != nullptr && cmdName[0] != '\0') {
+        doc["cmd"] = cmdName;
+    }
+    doc["device_id"] = buildDeviceId();
+    doc["mac_address"] = g_hardwareMac;
+    if (g_assignedFarmerId.length() > 0) {
+        doc["farmer_id"] = g_assignedFarmerId;
+    }
+    if (g_cfg.shedId.length() > 0) {
+        doc["shed_id"] = g_cfg.shedId;
+    }
+    doc["ok"] = ok;
+    doc["status"] = statusStr;
+    doc["interlock_triggered"] = interlockTriggered;
+    if (errorMessage != nullptr && errorMessage[0] != '\0') {
+        doc["error_message"] = errorMessage;
+    }
+    JsonObject act = doc["actuators"].to<JsonObject>();
+    populateActuatorsJson(act);
+
+    String out;
+    serializeJson(doc, out);
+    g_ws.sendTXT(out);
+}
+
+void applyCloudSyncOrAssignment(const JsonDocument& doc, const char* msgType, const char* cmdId) {
+    if (doc["assigned"].is<bool>() && !doc["assigned"].as<bool>()) {
+        clearCloudAssignment("cloud_unassigned", "# [CLOUD] Online & Unassigned -> waiting for Admin Dashboard assignment");
+        if (cmdId != nullptr && cmdId[0] != '\0') {
+            sendWsAck(cmdId, msgType, true, "APPLIED", false);
+        }
+        return;
+    }
+
+    String farmerId = doc["farmer_id"] | "";
+    String shedId   = doc["shed_id"] | "";
+    farmerId.trim();
+    shedId.trim();
+
+    if (farmerId.length() == 0) {
+        Serial.printf("# [CLOUD] Ignoring %s without farmer_id\n", msgType);
+        if (cmdId != nullptr && cmdId[0] != '\0') {
+            sendWsAck(cmdId, msgType, false, "REJECTED", false, "missing_farmer_id");
+        }
+        return;
+    }
+
+    g_assigned = true;
+    g_assignedFarmerId = farmerId;
+    g_cfg.shedId = shedId;
+    persistAssignmentHints(farmerId, shedId);
+
+    g_testStep = 0;
+    JsonObjectConst src = doc["actuators"].is<JsonObjectConst>()
+        ? doc["actuators"].as<JsonObjectConst>()
+        : doc.as<JsonObjectConst>();
+    ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
+    bool interlock = false;
+    applyActuatorState(next, "cloud_sync", &interlock);
+
+    Serial.printf("# [CLOUD] %s -> farmer=%s shed=%s (cooler=%d fan=%d heater=%d light=%d pwm=%d%%)\n",
+                  msgType,
+                  g_assignedFarmerId.c_str(),
+                  g_cfg.shedId.length() > 0 ? g_cfg.shedId.c_str() : "-",
+                  g_actuators.cooler ? 1 : 0,
+                  g_actuators.fan ? 1 : 0,
+                  g_actuators.heater ? 1 : 0,
+                  g_actuators.light ? 1 : 0,
+                  g_actuators.lightBrightness);
+
+    if (cmdId != nullptr && cmdId[0] != '\0') {
+        sendWsAck(cmdId, msgType, true, "APPLIED", interlock);
+    }
+    emitAck(msgType, true, interlock, nullptr, cmdId);
+}
+
+void handleWsTextMessage(const uint8_t* payload, size_t length) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload, length);
+    if (err) {
+        Serial.printf("# [WS] Invalid JSON frame: %s\n", err.c_str());
+        return;
+    }
+
+    String msgType = doc["type"] | (doc["cmd"] | "");
+    msgType.trim();
+    msgType.toUpperCase();
+    const char* cmdId = doc["cmd_id"] | "";
+
+    if (msgType == "REGISTERED") {
+        const bool assigned = doc["assigned"] | false;
+        if (!assigned) {
+            clearCloudAssignment("cloud_unassigned", "# [CLOUD] Online & Unassigned -> waiting for Admin Dashboard assignment");
+            if (cmdId != nullptr && cmdId[0] != '\0') {
+                sendWsAck(cmdId, "REGISTERED", true, "APPLIED", false);
+            }
+        } else {
+            applyCloudSyncOrAssignment(doc, "REGISTERED", cmdId);
+        }
+        return;
+    }
+
+    if (msgType == "SYNC_STATE" || msgType == "ASSIGNED") {
+        applyCloudSyncOrAssignment(doc, msgType.c_str(), cmdId);
+        return;
+    }
+
+    if (msgType == "UNASSIGNED") {
+        g_testStep = 0;
+        clearCloudAssignment("cloud_unassigned", "# [CLOUD] Unassigned by server -> all actuators forced OFF");
+        if (cmdId != nullptr && cmdId[0] != '\0') {
+            sendWsAck(cmdId, "UNASSIGNED", true, "APPLIED", false);
+        }
+        emitAck("UNASSIGNED", true, false, nullptr, cmdId);
+        return;
+    }
+
+    if (msgType == "SET_STATE" || msgType == "SET_ACTUATOR" || msgType == "ALL_OFF") {
+        String cmdFarmerId = doc["farmer_id"] | "";
+        cmdFarmerId.trim();
+
+        // Strict ownership enforcement: reject commands when unassigned or farmer_id mismatches.
+        if (!g_assigned || g_assignedFarmerId.length() == 0 || cmdFarmerId != g_assignedFarmerId) {
+            Serial.printf("# [SECURITY] Rejected cloud %s (assigned=%d, expected_farmer='%s', got_farmer='%s')\n",
+                          msgType.c_str(), g_assigned ? 1 : 0, g_assignedFarmerId.c_str(), cmdFarmerId.c_str());
+            sendWsAck(cmdId, msgType.c_str(), false, "REJECTED", false, "unassigned_or_farmer_mismatch");
+            return;
+        }
+
+        g_testStep = 0;
+        if (msgType == "SET_STATE") {
+            JsonObjectConst src = doc["actuators"].is<JsonObjectConst>()
+                ? doc["actuators"].as<JsonObjectConst>()
+                : doc.as<JsonObjectConst>();
+            ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
+            bool interlock = false;
+            applyActuatorState(next, "cloud_ws", &interlock);
+            sendWsAck(cmdId, "SET_STATE", true, "APPLIED", interlock);
+            emitAck("WS_SET_STATE", true, interlock, nullptr, cmdId);
+        } else if (msgType == "SET_ACTUATOR") {
+            String actuator = doc["actuator"] | "";
+            bool state = doc["state"] | false;
+            bool hasVal = doc["value"].is<int>() || doc["value"].is<float>();
+            int value = hasVal ? static_cast<int>(roundf(doc["value"].as<float>())) : 0;
+
+            bool interlock = false;
+            bool ok = setSingleActuator(actuator, state, value, hasVal, "cloud_ws", &interlock);
+            sendWsAck(cmdId, "SET_ACTUATOR", ok, ok ? "APPLIED" : "REJECTED", interlock, ok ? nullptr : "unknown_actuator");
+            emitAck("WS_SET_ACTUATOR", ok, interlock, ok ? nullptr : "unknown_actuator", cmdId);
+        } else {
+            ActuatorState offState;
+            applyActuatorState(offState, "cloud_ws");
+            sendWsAck(cmdId, "ALL_OFF", true, "APPLIED", false);
+            emitAck("WS_ALL_OFF", true, false, nullptr, cmdId);
+        }
+        return;
+    }
+
+    if (msgType == "REBOOT") {
+        Serial.println(F("# [CLOUD] Reboot command received -> sending ACK and restarting..."));
+        sendWsAck(cmdId, "REBOOT", true, "APPLIED", false);
+        emitAck("REBOOT", true, false, nullptr, cmdId);
+        g_ws.loop();
+        delay(150);
+        Serial.flush();
+        ESP.restart();
+    }
+}
+
+void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+    switch (type) {
+        case WStype_DISCONNECTED:
+            if (g_wsConnected) {
+                Serial.println(F("# [WS] Disconnected from cloud WebSocket; waiting for auto-reconnect."));
+            }
+            g_wsConnected = false;
+            g_wsFirstTelemSent = false;
+            break;
+
+        case WStype_CONNECTED:
+            g_wsConnected = true;
+            g_wsFirstTelemSent = false;
+            Serial.printf("# [WS] Connected to %s\n", g_ws.getUrl().c_str());
+            sendWsOnlinePacket();
+            break;
+
+        case WStype_TEXT:
+            handleWsTextMessage(payload, length);
+            break;
+
+        case WStype_ERROR:
+            g_wsConnected = false;
+            Serial.println(F("# [WS] WebSocket transport error."));
+            break;
+
+        default:
+            break;
+    }
+}
+
+void connectWebSocket() {
+    bool useSsl = true;
+    String host;
+    uint16_t port = 443;
+    String wsPath;
+    if (!parseWsEndpoint(g_cfg.apiBase, useSsl, host, port, wsPath)) {
+        Serial.println(F("# [WS] Invalid API base URL; WebSocket disabled until SET_API is valid."));
+        return;
+    }
+
+    String extraHdrs;
+    if (g_cfg.deviceKey.length() > 0) {
+        extraHdrs = "X-Device-Key: " + g_cfg.deviceKey;
+    }
+    g_ws.setExtraHeaders(extraHdrs.c_str());
+    g_ws.onEvent(onWebSocketEvent);
+    g_ws.setReconnectInterval(WS_RECONNECT_INTERVAL_MS);
+    g_ws.enableHeartbeat(WS_HEARTBEAT_PING_MS, WS_HEARTBEAT_TIMEOUT_MS, WS_HEARTBEAT_FAIL_COUNT);
+
+    if (useSsl) {
+        g_ws.beginSSL(host.c_str(), port, wsPath.c_str(), "", "arduino");
+    } else {
+        g_ws.begin(host.c_str(), port, wsPath.c_str(), "arduino");
+    }
+
+    g_wsInitialized = true;
+    g_wsNeedsReinit = false;
+    Serial.printf("# [WS] Connecting via %s://%s:%u%s\n",
+                  useSsl ? "wss" : "ws", host.c_str(), port, wsPath.c_str());
+}
+
+void maintainWifi() {
+    if (g_pendingWifiApplyAtMs != 0 && static_cast<int32_t>(millis() - g_pendingWifiApplyAtMs) >= 0) {
+        g_pendingWifiApplyAtMs = 0;
+        stopSoftApPortal();
+        triggerWifiReconnect();
+    }
+
+    if (g_apActive) {
+        g_webServer.handleClient();
+    }
+
+    if (isPlaceholderValue(g_cfg.wifiSsid)) {
+        if (!g_apActive) {
+            startSoftApPortal(true);
+        }
+        return;
+    }
+
     const bool connected = (WiFi.status() == WL_CONNECTED);
     if (connected && !g_wifiConnectedPrev) {
         g_wifiConnectedPrev = true;
+        g_wifiDisconnectedSinceMs = 0;
+        if (g_apActive) {
+            stopSoftApPortal();
+            WiFi.mode(WIFI_STA);
+        }
         Serial.printf("# [WIFI] Connected! IP=%s RSSI=%d dBm\n",
                       WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    } else if (!connected && g_wifiConnectedPrev) {
-        g_wifiConnectedPrev = false;
-        Serial.println(F("# [WIFI] Disconnected; continuing USB Serial operation."));
-    }
-
-    if (!connected && (millis() - g_lastWifiAttemptMs >= WIFI_RETRY_INTERVAL_MS)) {
-        triggerWifiReconnect();
-    }
-}
-
-bool executeHttpRequest(const char* method, const String& url, const String& body, int& outCode, String& outResp) {
-    HTTPClient http;
-    http.setTimeout(HTTP_TIMEOUT_MS);
-    http.setConnectTimeout(HTTP_TIMEOUT_MS);
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-
-    bool begun = false;
-    WiFiClient plainClient;
-    WiFiClientSecure secureClient;
-    if (url.startsWith("https://")) {
-        // Allows connecting to cloud HTTPS backends without embedding rotating root CAs in flash.
-        secureClient.setInsecure();
-        begun = http.begin(secureClient, url);
-    } else {
-        begun = http.begin(plainClient, url);
-    }
-
-    if (!begun) {
-        outCode = -1;
-        return false;
-    }
-
-    if (g_cfg.deviceKey.length() > 0) {
-        http.addHeader("X-Device-Key", g_cfg.deviceKey);
-    }
-    if (body.length() > 0) {
-        http.addHeader("Content-Type", "application/json");
-    }
-
-    if (strcmp(method, "POST") == 0) {
-        outCode = http.POST(body);
-    } else {
-        outCode = http.GET();
-    }
-
-    if (outCode > 0) {
-        outResp = http.getString();
-    }
-    http.end();
-    return outCode >= 200 && outCode < 300;
-}
-
-void pollBackendDeviceState() {
-    if (WiFi.status() != WL_CONNECTED || g_cfg.apiBase.length() == 0) {
-        return;
-    }
-    const String url = g_cfg.apiBase + "/api/v1/control/" + g_cfg.shedId + "/device-state";
-    int code = 0;
-    String resp;
-    if (!executeHttpRequest("GET", url, "", code, resp)) {
-        if (code != g_lastPollErrorCode) {
-            g_lastPollErrorCode = code;
-            Serial.printf("# [HTTP] device-state poll failed (code=%d)\n", code);
+    } else if (!connected) {
+        if (g_wifiConnectedPrev) {
+            g_wifiConnectedPrev = false;
+            g_wifiDisconnectedSinceMs = millis();
+            disconnectWebSocket();
+            Serial.println(F("# [WIFI] Disconnected; continuing USB Serial operation."));
+        } else if (g_wifiDisconnectedSinceMs == 0) {
+            g_wifiDisconnectedSinceMs = millis();
         }
-        return;
-    }
-    g_lastPollErrorCode = 0;
 
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, resp);
-    if (err) {
-        return;
-    }
+        const uint32_t now = millis();
+        if (!g_apActive && (now - g_wifiDisconnectedSinceMs >= SOFTAP_FALLBACK_DELAY_MS)) {
+            startSoftApPortal(false);
+        }
 
-    JsonObject src = doc["actuators"].is<JsonObject>()
-        ? doc["actuators"].as<JsonObject>()
-        : doc.as<JsonObject>();
-
-    ActuatorState next = g_actuators;
-    if (src["cooler"].is<bool>()) next.cooler = src["cooler"].as<bool>();
-    if (src["fan"].is<bool>()) next.fan = src["fan"].as<bool>();
-    if (src["heater"].is<bool>()) next.heater = src["heater"].as<bool>();
-    const bool hasLight = src["light"].is<bool>();
-    const bool hasBright = src["light_brightness"].is<int>();
-    if (hasLight) next.light = src["light"].as<bool>();
-    if (hasBright) {
-        next.lightBrightness = src["light_brightness"].as<int>();
-        if (!hasLight) {
-            next.light = (next.lightBrightness > 0);
+        const uint32_t retryInterval = g_apActive ? SOFTAP_FALLBACK_DELAY_MS : WIFI_RETRY_INTERVAL_MS;
+        if (now - g_lastWifiAttemptMs >= retryInterval) {
+            triggerWifiReconnect();
         }
     }
+}
 
-    bool interlock = false;
-    if (applyActuatorState(next, "http_poll", &interlock)) {
-        emitAck("HTTP_SYNC", true, interlock);
+void maintainCloudWebSocket() {
+    if (WiFi.status() != WL_CONNECTED) {
+        disconnectWebSocket();
+        return;
+    }
+    if (g_wsNeedsReinit) {
+        disconnectWebSocket();
+    }
+    if (!g_wsInitialized) {
+        connectWebSocket();
+    }
+    if (g_wsInitialized) {
+        g_ws.loop();
     }
 }
 
-void postBackendTelemetry() {
-    if (WiFi.status() != WL_CONNECTED || g_cfg.apiBase.length() == 0) {
+void maybeEmitWsTelemetry() {
+    if (!g_wsConnected || !g_assigned || !g_sensors.sensorsConnected) {
         return;
     }
-    const String url = g_cfg.apiBase + "/api/v1/telemetry/record";
+
+    const float temp = constrain(roundf(g_sensors.temperature * 10.0f) / 10.0f, 0.0f, 60.0f);
+    const float hum  = constrain(roundf(g_sensors.humidity * 10.0f) / 10.0f, 0.0f, 100.0f);
+    const float aqi  = constrain(roundf(g_sensors.airQuality * 10.0f) / 10.0f, 0.0f, 100.0f);
+    const float lux  = constrain(roundf(g_sensors.lightLux * 10.0f) / 10.0f, 0.0f, 500.0f);
+
+    const bool readingChanged = !g_wsFirstTelemSent ||
+                                isnan(g_lastWsTemp) || fabsf(temp - g_lastWsTemp) >= 0.2f ||
+                                isnan(g_lastWsHum)  || fabsf(hum - g_lastWsHum)   >= 0.5f ||
+                                isnan(g_lastWsAqi)  || fabsf(aqi - g_lastWsAqi)   >= 1.0f ||
+                                isnan(g_lastWsLux)  || fabsf(lux - g_lastWsLux)   >= 2.0f;
+
+    const uint32_t now = millis();
+    if (g_wsFirstTelemSent && ((now - g_lastWsTelemMs) < WS_TELEM_MIN_INTERVAL_MS || !readingChanged)) {
+        return;
+    }
 
     JsonDocument doc;
-    doc["shed_id"] = g_cfg.shedId;
+    doc["type"] = "TELEMETRY";
     doc["device_id"] = buildDeviceId();
-    doc["temperature"] = constrain(roundf(g_sensors.temperature * 10.0f) / 10.0f, 0.0f, 60.0f);
-    doc["humidity"] = constrain(roundf(g_sensors.humidity * 10.0f) / 10.0f, 0.0f, 100.0f);
-    doc["air_quality"] = constrain(roundf(g_sensors.airQuality * 10.0f) / 10.0f, 0.0f, 100.0f);
-    doc["light_lux"] = constrain(roundf(g_sensors.lightLux * 10.0f) / 10.0f, 0.0f, 500.0f);
-    doc["sensors_connected"] = g_sensors.sensorsConnected;
+    doc["mac_address"] = g_hardwareMac;
+    doc["farmer_id"] = g_assignedFarmerId;
+    if (g_cfg.shedId.length() > 0) {
+        doc["shed_id"] = g_cfg.shedId;
+    }
+    doc["temperature"] = temp;
+    doc["humidity"] = hum;
+    doc["air_quality"] = aqi;
+    doc["light_lux"] = lux;
+    doc["sensors_connected"] = true;
     doc["sequence_number"] = g_seqNum;
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["schema_version"] = SCHEMA_VERSION;
-    doc["quality_status"] = g_sensors.sensorsConnected ? "GOOD" : "SIMULATED";
+    doc["quality_status"] = "GOOD";
+    JsonObject act = doc["actuators"].to<JsonObject>();
+    populateActuatorsJson(act);
 
-    String body;
-    serializeJson(doc, body);
-
-    int code = 0;
-    String resp;
-    if (!executeHttpRequest("POST", url, body, code, resp)) {
-        if (code != g_lastPostErrorCode) {
-            g_lastPostErrorCode = code;
-            Serial.printf("# [HTTP] telemetry POST failed (code=%d)\n", code);
-        }
-        return;
+    String out;
+    serializeJson(doc, out);
+    if (g_ws.sendTXT(out)) {
+        g_wsFirstTelemSent = true;
+        g_lastWsTelemMs = now;
+        g_lastWsTemp = temp;
+        g_lastWsHum = hum;
+        g_lastWsAqi = aqi;
+        g_lastWsLux = lux;
     }
-    g_lastPostErrorCode = 0;
 }
 
 // ============================================================================
@@ -1023,9 +1656,18 @@ void updateStatusLed() {
     if (g_testStep > 0 || (g_lastInterlockMs > 0 && now - g_lastInterlockMs < 3000)) {
         periodMs = 200;
         onMs = 100;
+    } else if (g_apActive && WiFi.status() != WL_CONNECTED) {
+        periodMs = 500;
+        onMs = 250;
+    } else if (g_wsConnected && g_assigned) {
+        periodMs = 1000;
+        onMs = 920;
+    } else if (g_wsConnected) {
+        periodMs = 1000;
+        onMs = 500;
     } else if (WiFi.status() == WL_CONNECTED) {
         periodMs = 1000;
-        onMs = 800;
+        onMs = 200;
     }
 
     const uint32_t phase = now % periodMs;
@@ -1041,13 +1683,14 @@ void updateStatusLed() {
 // ============================================================================
 
 void setup() {
+    initHardwareIdentity();
     loadConfigFromNvs();
     initHardwarePins();
 
     Serial.begin(SERIAL_BAUD_RATE);
     delay(100);
-    Serial.printf("\n# Setu / SeriCare ESP32 Firmware v%s booted (shed=%s, active_low=%d)\n",
-                  FIRMWARE_VERSION, g_cfg.shedId.c_str(), g_cfg.relayActiveLow ? 1 : 0);
+    Serial.printf("\n# Setu / SeriCare ESP32 Firmware v%s booted (device=%s, mac=%s, active_low=%d)\n",
+                  FIRMWARE_VERSION, buildDeviceId().c_str(), g_hardwareMac.c_str(), g_cfg.relayActiveLow ? 1 : 0);
     Serial.println(F("# Channel 1: USB Serial (115200 baud) ready. Type HELP for commands."));
 
     initSensors();
@@ -1056,7 +1699,8 @@ void setup() {
     if (!isPlaceholderValue(g_cfg.wifiSsid)) {
         triggerWifiReconnect();
     } else {
-        Serial.println(F("# Channel 2: Wi-Fi unconfigured (running in USB-Serial mode; use SET_WIFI/SET_API/SET_KEY to enable)."));
+        Serial.println(F("# Channel 2: Wi-Fi unconfigured -> starting SoftAP setup ('Setu-ESP32-Setup' at http://192.168.4.1)."));
+        startSoftApPortal(true);
     }
 
     emitSerialTelemetry();
@@ -1066,6 +1710,7 @@ void loop() {
     pollSerialCommands();
     updateSelfTest();
     maintainWifi();
+    maintainCloudWebSocket();
     updateStatusLed();
 
     const uint32_t now = millis();
@@ -1073,20 +1718,11 @@ void loop() {
     if (now - g_lastSensorMs >= SENSOR_POLL_INTERVAL_MS) {
         g_lastSensorMs = now;
         pollSensors();
+        maybeEmitWsTelemetry();
     }
 
     if (now - g_lastSerialTelemMs >= SERIAL_TELEM_INTERVAL_MS) {
         g_lastSerialTelemMs = now;
         emitSerialTelemetry();
-    }
-
-    if (now - g_lastHttpPollMs >= HTTP_STATE_POLL_MS) {
-        g_lastHttpPollMs = now;
-        pollBackendDeviceState();
-    }
-
-    if (now - g_lastHttpPostMs >= HTTP_TELEM_POST_MS) {
-        g_lastHttpPostMs = now;
-        postBackendTelemetry();
     }
 }

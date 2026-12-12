@@ -174,6 +174,7 @@ window.fetch = async function(resource, init = {}) {
 };
 let availableSheds = [];
 let allFarmersData = [];
+let allDevicesData = [];
 let farmersCurrentPage = 1;
 let farmersPageSize = 10;
 let farmersFilteredList = [];
@@ -1835,6 +1836,7 @@ async function handleLogout(msg) {
   document.documentElement.classList.remove('user-logged-in');
 
   allFarmersData = [];
+  allDevicesData = [];
   farmersFilteredList = [];
 
   // Notify server to revoke this specific session
@@ -3001,53 +3003,161 @@ function renderFarmerGrowthChart(growth) {
 // 7. MODULE 9: FARMER MANAGEMENT
 // ==========================================================================
 
+function normalizeDeviceRecord(d) {
+  const devId = (d?.device_id || d?.id || '').toString().trim();
+  const rawStatus = (d?.status || (d?.is_active === true || d?.ws_connected === true ? 'ONLINE' : 'OFFLINE')).toString().toUpperCase();
+  const isOnline = rawStatus === 'ONLINE' || d?.is_active === true || d?.ws_connected === true;
+  const farmerId = d?.assigned_farmer_id || d?.farmer_id || d?.owner_farmer_id || null;
+  const farmerName = d?.assigned_farmer_name || d?.farmer_name || null;
+  const shedId = d?.shed_id || null;
+  const explicitAssignment = (d?.assignment_status || '').toString().toUpperCase();
+  const isAssigned = explicitAssignment === 'ASSIGNED' || (explicitAssignment !== 'UNASSIGNED' && Boolean(farmerId));
+  return {
+    ...d,
+    device_id: devId,
+    device_name: d?.device_name || 'Setu ESP32 Controller',
+    assigned_farmer_id: farmerId,
+    assigned_farmer_name: farmerName,
+    farmer_id: farmerId,
+    owner_farmer_id: d?.owner_farmer_id || farmerId,
+    farmer_name: farmerName,
+    shed_id: shedId,
+    farm_name: d?.farm_name || d?.shed_name || shedId || null,
+    assignment_status: isAssigned ? 'ASSIGNED' : 'UNASSIGNED',
+    status: rawStatus || (isOnline ? 'ONLINE' : 'OFFLINE'),
+    is_active: isOnline,
+    firmware_version: d?.firmware_version || 'v2.4.1-prod',
+    auth_mode: d?.auth_mode || 'mTLS + ECC608',
+    last_seen_at: d?.last_seen_at || null
+  };
+}
+
+function getDevicesByFarmerOrShed(farmer) {
+  if (!farmer || !Array.isArray(allDevicesData) || allDevicesData.length === 0) return [];
+  const fId = farmer.id ? String(farmer.id) : '';
+  const fUser = farmer.username ? String(farmer.username) : '';
+  const fShed = farmer.shed_id ? String(farmer.shed_id) : '';
+  const fAssignedDev = farmer.assigned_device_id ? String(farmer.assigned_device_id) : '';
+
+  const exactMatches = allDevicesData.filter(d => {
+    if (fAssignedDev && d.device_id === fAssignedDev) return true;
+    if (fId && (d.farmer_id === fId || d.owner_farmer_id === fId)) return true;
+    if (fUser && (d.farmer_id === fUser || d.owner_farmer_id === fUser)) return true;
+    return false;
+  });
+  if (exactMatches.length > 0) return exactMatches;
+
+  if (fShed) {
+    return allDevicesData.filter(d =>
+      d.shed_id === fShed &&
+      !d.farmer_id &&
+      !d.owner_farmer_id &&
+      d.assignment_status === 'ASSIGNED'
+    );
+  }
+  return [];
+}
+
+function resolveFarmerForDevice(device, farmersList = allFarmersData) {
+  if (!device || !Array.isArray(farmersList)) return null;
+  const devId = device.device_id;
+  const dFarmerId = device.farmer_id || device.owner_farmer_id;
+  if (dFarmerId) {
+    const byId = farmersList.find(f => f.id === dFarmerId || f.username === dFarmerId);
+    if (byId) return byId;
+  }
+  return farmersList.find(f => f.assigned_device_id && f.assigned_device_id === devId) || null;
+}
+
+async function fetchFarmersListData() {
+  let farmers = [];
+  try {
+    const res = await fetch(`${API_BASE_URL}/admin/farmers`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    if (res.ok) {
+      const rawFarmers = await res.json();
+      farmers = (rawFarmers || []).map(f => ({ ...f, is_active: f.is_active !== false }));
+    }
+  } catch (_) {}
+
+  if ((!farmers || farmers.length === 0) && window.SetuFirebase && SetuFirebase.isAvailable) {
+    try {
+      const snap = await SetuFirebase.db.collection('users').where('role', '==', 'farmer').get();
+      if (!snap.empty) {
+        farmers = snap.docs.map(doc => {
+          const data = doc.data();
+          return {
+            id: data.id || doc.id,
+            username: data.username || doc.id,
+            full_name: data.full_name || 'Enrolled Farmer',
+            phone: data.phone || '',
+            whatsapp_number: data.whatsapp_number || data.phone || '',
+            official_email: data.official_email || '',
+            farm_name: data.farm_name || 'Rearing Shed',
+            region: data.region || 'Karnataka, India',
+            shed_id: data.shed_id || 'shed_01',
+            batch_id: data.batch_id || 'SERI-2026',
+            dfl_capacity: data.dfl_capacity || '250 DFL',
+            breed: data.breed || 'Double Hybrid',
+            current_stage: data.current_stage || 3,
+            assigned_device_id: data.assigned_device_id || null,
+            device_online: Boolean(data.device_online),
+            is_active: data.is_active !== false,
+            created_at: data.created_at || new Date().toISOString()
+          };
+        });
+      }
+    } catch (fe) {
+      console.warn('Firestore loadFarmers fallback notice:', fe);
+    }
+  }
+
+  return farmers;
+}
+
+async function fetchDevicesListData() {
+  let devices = [];
+  try {
+    const res = await fetch(`${API_BASE_URL}/admin/devices`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    if (res.ok) {
+      const raw = await res.json();
+      if (Array.isArray(raw)) {
+        devices = raw.map(normalizeDeviceRecord).filter(d => d.device_id);
+      }
+    }
+  } catch (_) {}
+
+  if (devices.length === 0 && window.SetuFirebase && SetuFirebase.isAvailable) {
+    try {
+      const snap = await SetuFirebase.db.collection('devices').get();
+      if (!snap.empty) {
+        devices = snap.docs.map(d => {
+          const data = d.data() || {};
+          return normalizeDeviceRecord({ ...data, device_id: data.device_id || d.id });
+        }).filter(d => d.device_id);
+      }
+    } catch (fe) {
+      console.warn('Firestore loadDevices fallback notice:', fe);
+    }
+  }
+
+  allDevicesData = devices;
+  return devices;
+}
+
 async function loadFarmers() {
   const tbody = document.getElementById('farmersTableBody');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; padding: 24px;">Loading farmers from database...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="11" style="text-align: center; padding: 24px;">Loading farmers from database...</td></tr>';
 
   try {
-    let farmers = [];
-    try {
-      const res = await fetch(`${API_BASE_URL}/admin/farmers`, {
-        headers: { 'Authorization': `Bearer ${adminToken}` }
-      });
-      if (res.ok) {
-        const rawFarmers = await res.json();
-        farmers = (rawFarmers || []).map(f => ({ ...f, is_active: f.is_active !== false }));
-      }
-    } catch (_) {}
-
-    // Direct Cloud Firestore Fallback
-    if ((!farmers || farmers.length === 0) && window.SetuFirebase && SetuFirebase.isAvailable) {
-      try {
-        const snap = await SetuFirebase.db.collection('users').where('role', '==', 'farmer').get();
-        if (!snap.empty) {
-          farmers = snap.docs.map(doc => {
-            const data = doc.data();
-            return {
-              id: data.id || doc.id,
-              username: data.username || doc.id,
-              full_name: data.full_name || 'Enrolled Farmer',
-              phone: data.phone || '',
-              whatsapp_number: data.whatsapp_number || data.phone || '',
-              official_email: data.official_email || '',
-              farm_name: data.farm_name || 'Rearing Shed',
-              region: data.region || 'Karnataka, India',
-              shed_id: data.shed_id || 'shed_01',
-              batch_id: data.batch_id || 'SERI-2026',
-              dfl_capacity: data.dfl_capacity || '250 DFL',
-              breed: data.breed || 'Double Hybrid',
-              current_stage: data.current_stage || 3,
-              is_active: data.is_active !== false,
-              created_at: data.created_at || new Date().toISOString()
-            };
-          });
-        }
-      } catch (fe) {
-        console.warn('Firestore loadFarmers fallback notice:', fe);
-      }
-    }
+    let [farmers] = await Promise.all([
+      fetchFarmersListData(),
+      fetchDevicesListData()
+    ]);
 
     if (!farmers || farmers.length === 0) {
       farmers = [
@@ -3105,7 +3215,21 @@ async function loadFarmers() {
       ];
     }
 
-    allFarmersData = farmers || [];
+    allFarmersData = (farmers || []).map(f => {
+      const matchedDevices = getDevicesByFarmerOrShed(f);
+      const primaryDev = matchedDevices[0] || null;
+      const assignedDeviceId = f.assigned_device_id || (primaryDev ? primaryDev.device_id : null);
+      const deviceOnline = primaryDev
+        ? Boolean(primaryDev.is_active || primaryDev.status === 'ONLINE')
+        : Boolean(f.device_online);
+      return {
+        ...f,
+        assigned_device_id: assignedDeviceId,
+        device_online: deviceOnline,
+        assigned_device: primaryDev
+      };
+    });
+
     document.getElementById('farmersBadgeCount').textContent = `${allFarmersData.length} Enrolled`;
     const navFarmerEl = document.getElementById('navFarmerCount'); if (navFarmerEl) navFarmerEl.textContent = allFarmersData.length;
 
@@ -3124,7 +3248,7 @@ async function loadFarmers() {
 
     renderFarmersTable(allFarmersData);
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--rose); padding: 24px;">Error: ${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--rose); padding: 24px;">Error: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -3144,7 +3268,7 @@ function renderFarmersPage() {
 
   const total = farmersFilteredList.length;
   if (total === 0) {
-    tbody.innerHTML = `<tr><td colspan="10">
+    tbody.innerHTML = `<tr><td colspan="11">
       <div class="honest-empty-state">
         <i data-lucide="users"></i>
         <h4>No Farmers Found</h4>
@@ -3156,43 +3280,67 @@ function renderFarmersPage() {
     return;
   }
 
-  tbody.innerHTML = farmersFilteredList.map(f => `
-    <tr data-id="${f.id}">
+  tbody.innerHTML = farmersFilteredList.map(f => {
+    const matchedDevices = getDevicesByFarmerOrShed(f);
+    const primaryDev = matchedDevices[0] || f.assigned_device || null;
+    const devId = f.assigned_device_id || (primaryDev ? primaryDev.device_id : '');
+    const devOnline = primaryDev ? Boolean(primaryDev.is_active || primaryDev.status === 'ONLINE') : Boolean(f.device_online);
+    const escFarmerId = escapeHtml(f.id);
+    const esp32CellHtml = devId
+      ? `<div style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start;">
+           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+             <span class="badge badge-info" style="font-family: var(--font-mono); font-size: 0.72rem;">${escapeHtml(devId)}</span>
+             <span class="badge ${devOnline ? 'badge-success' : 'badge-neutral'}" style="font-size: 0.68rem;">${devOnline ? 'ONLINE' : 'OFFLINE'}</span>
+           </div>
+           <button type="button" class="btn btn-outline btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignEsp32Modal('${escFarmerId}')">Manage / Change</button>
+         </div>`
+      : `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+           <span class="badge badge-neutral">Unassigned</span>
+           <button type="button" class="btn btn-primary btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignEsp32Modal('${escFarmerId}')">Assign ESP32</button>
+         </div>`;
+
+    return `
+    <tr data-id="${escFarmerId}">
       <td class="td-bulk-select" style="text-align: center;">
-        <input type="checkbox" class="row-select-checkbox" data-row-id="${f.id}" aria-label="Select Farmer" onchange="SetuTableManager.handleRowCheck('farmersTable', '${f.id}', this)">
+        <input type="checkbox" class="row-select-checkbox" data-row-id="${escFarmerId}" aria-label="Select Farmer" onchange="SetuTableManager.handleRowCheck('farmersTable', '${escFarmerId}', this)">
       </td>
-      <td style="font-weight: 700;">${f.full_name || f.username}</td>
-      <td style="font-family: var(--font-mono); font-size: 0.78rem;">${f.phone || '--'}</td>
-      <td>${f.farm_name || 'Rearing Shed'}</td>
-      <td>${f.region || 'Karnataka'}</td>
-      <td>${f.dfl_capacity || '200 DFL'}</td>
-      <td style="font-size: 0.76rem;">${f.breed || 'Double Hybrid'}</td>
-      <td><span class="badge badge-info">Instar ${f.current_stage || 3}</span></td>
+      <td style="font-weight: 700;">${escapeHtml(f.full_name || f.username)}</td>
+      <td style="font-family: var(--font-mono); font-size: 0.78rem;">${escapeHtml(f.phone || '--')}</td>
+      <td>${escapeHtml(f.farm_name || 'Rearing Shed')}</td>
+      <td>${escapeHtml(f.region || 'Karnataka')}</td>
+      <td>${escapeHtml(f.dfl_capacity || '200 DFL')}</td>
+      <td style="font-size: 0.76rem;">${escapeHtml(f.breed || 'Double Hybrid')}</td>
+      <td><span class="badge badge-info">Instar ${escapeHtml(String(f.current_stage || 3))}</span></td>
       <td><span class="badge ${f.is_active !== false ? 'badge-success' : 'badge-danger'}">${f.is_active !== false ? 'ACTIVE' : 'SUSPENDED'}</span></td>
+      <td>${esp32CellHtml}</td>
       <td>
         <div class="row-action-dropdown">
-          <button type="button" class="action-dots-trigger" onclick="toggleRowActionMenu(event, 'farmer-${f.id}')" title="Actions" aria-label="Farmer Actions">
+          <button type="button" class="action-dots-trigger" onclick="toggleRowActionMenu(event, 'farmer-${escFarmerId}')" title="Actions" aria-label="Farmer Actions">
             <i data-lucide="more-vertical"></i>
           </button>
-          <div class="row-action-menu hidden" id="row-action-menu-farmer-${f.id}">
-            <button type="button" class="row-action-item" onclick="openFarmerDrawer('${f.id}'); closeAllRowActionMenus();">
+          <div class="row-action-menu hidden" id="row-action-menu-farmer-${escFarmerId}">
+            <button type="button" class="row-action-item" onclick="openFarmerDrawer('${escFarmerId}'); closeAllRowActionMenus();">
               <i data-lucide="eye"></i> <span>View Full Profile</span>
             </button>
-            <button type="button" class="row-action-item" onclick="openEditFarmerModal('${f.id}'); closeAllRowActionMenus();">
+            <button type="button" class="row-action-item" onclick="openEditFarmerModal('${escFarmerId}'); closeAllRowActionMenus();">
               <i data-lucide="edit-3"></i> <span>Edit Farmer & Shed</span>
             </button>
-            <button type="button" class="row-action-item" onclick="toggleFarmerStatus('${f.id}', ${f.is_active !== false}); closeAllRowActionMenus();">
+            <button type="button" class="row-action-item" onclick="openAssignEsp32Modal('${escFarmerId}'); closeAllRowActionMenus();">
+              <i data-lucide="cpu"></i> <span>${devId ? 'Manage / Change ESP32' : 'Assign ESP32'}</span>
+            </button>
+            <button type="button" class="row-action-item" onclick="toggleFarmerStatus('${escFarmerId}', ${f.is_active !== false}); closeAllRowActionMenus();">
               <i data-lucide="${f.is_active !== false ? 'pause-circle' : 'play-circle'}"></i> <span>${f.is_active !== false ? 'Suspend Account' : 'Activate Account'}</span>
             </button>
             <div class="row-action-divider"></div>
-            <button type="button" class="row-action-item danger-item" onclick="confirmDeleteFarmer('${f.id}'); closeAllRowActionMenus();">
+            <button type="button" class="row-action-item danger-item" onclick="confirmDeleteFarmer('${escFarmerId}'); closeAllRowActionMenus();">
               <i data-lucide="trash-2"></i> <span>Delete Farmer</span>
             </button>
           </div>
         </div>
       </td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   if (window.SetuTableManager) SetuTableManager.syncTable('farmersTable');
   if (window.lucide) lucide.createIcons();
@@ -3660,7 +3808,8 @@ function filterFarmersTable(query) {
       (f.full_name && f.full_name.toLowerCase().includes(q)) ||
       (f.username && f.username.toLowerCase().includes(q)) ||
       (f.phone && f.phone.includes(q)) ||
-      (f.farm_name && f.farm_name.toLowerCase().includes(q))
+      (f.farm_name && f.farm_name.toLowerCase().includes(q)) ||
+      (f.assigned_device_id && f.assigned_device_id.toLowerCase().includes(q))
     );
   }
   if (window.SetuTableManager) {
@@ -11215,97 +11364,400 @@ async function loadAlerts() {
   }
 }
 
+async function assignDeviceToFarmer(deviceId, farmerId, submitBtn = null, defaultBtnHtml = '') {
+  const cleanDevId = (deviceId || '').trim();
+  const cleanFarmerId = (farmerId || '').trim();
+  if (!cleanDevId || !cleanFarmerId) {
+    showToast('Please select or enter an ESP32 Device ID and farmer.', 'warning');
+    return;
+  }
+
+  const farmer = (allFarmersData || []).find(f => f.id === cleanFarmerId || f.username === cleanFarmerId) || null;
+  const shedId = farmer?.shed_id || `shed_${cleanFarmerId}`;
+  const nowIso = new Date().toISOString();
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.innerHTML = '<span>Assigning...</span>';
+  }
+
+  try {
+    let backendHandled = false;
+    let backendError = null;
+    try {
+      const res = await fetch(`${API_BASE_URL}/admin/devices/${encodeURIComponent(cleanDevId)}/assign`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${adminToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ farmer_id: cleanFarmerId, shed_id: shedId })
+      });
+      if (res.ok) {
+        backendHandled = true;
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        const msg = errData.detail || `Server returned ${res.status}`;
+        if (res.status === 404 || res.status === 405 || res.status >= 502) {
+          backendError = msg;
+        } else {
+          throw new Error(msg);
+        }
+      }
+    } catch (netErr) {
+      if (!window.SetuFirebase || !SetuFirebase.isAvailable) {
+        throw netErr;
+      }
+      backendError = netErr.message;
+    }
+
+    if (window.SetuFirebase && SetuFirebase.isAvailable) {
+      try {
+        const prevDevId = farmer?.assigned_device_id;
+        if (prevDevId && prevDevId !== cleanDevId) {
+          await SetuFirebase.db.collection('devices').doc(prevDevId).set({
+            assigned_farmer_id: null,
+            assigned_farmer_name: null,
+            farmer_id: null,
+            owner_farmer_id: null,
+            farmer_name: null,
+            shed_id: null,
+            farm_name: null,
+            assignment_status: 'UNASSIGNED',
+            updated_at: nowIso
+          }, { merge: true });
+        }
+
+        const resolvedFarmerName = farmer?.full_name || farmer?.username || cleanFarmerId;
+        await SetuFirebase.db.collection('devices').doc(cleanDevId).set({
+          device_id: cleanDevId,
+          id: cleanDevId,
+          assigned_farmer_id: cleanFarmerId,
+          assigned_farmer_name: resolvedFarmerName,
+          farmer_id: cleanFarmerId,
+          owner_farmer_id: cleanFarmerId,
+          farmer_name: resolvedFarmerName,
+          shed_id: shedId,
+          farm_name: farmer?.farm_name || shedId,
+          assignment_status: 'ASSIGNED',
+          assigned_at: nowIso,
+          updated_at: nowIso
+        }, { merge: true });
+
+        await SetuFirebase.db.collection('users').doc(cleanFarmerId).set({
+          assigned_device_id: cleanDevId,
+          shed_id: shedId,
+          updated_at: nowIso
+        }, { merge: true });
+      } catch (fe) {
+        if (!backendHandled) throw fe;
+        console.warn('Firestore device assignment sync notice:', fe);
+      }
+    } else if (!backendHandled && backendError) {
+      throw new Error(backendError);
+    }
+
+    closeAppModal();
+    showToast(`ESP32 ${cleanDevId} assigned to ${farmer?.full_name || cleanFarmerId}`, 'success');
+    await Promise.all([loadFarmers(), loadDevices()]);
+  } catch (err) {
+    showToast(`Failed to assign ESP32: ${err.message}`, 'error');
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = defaultBtnHtml || '<span>Assign ESP32</span>';
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
+async function openAssignEsp32Modal(farmerId) {
+  let farmer = (allFarmersData && allFarmersData.find(f => f.id === farmerId || f.username === farmerId)) || null;
+  if (!farmer) {
+    showToast('Farmer record not found', 'error');
+    return;
+  }
+
+  if (!Array.isArray(allDevicesData) || allDevicesData.length === 0) {
+    await fetchDevicesListData();
+  }
+
+  const matched = getDevicesByFarmerOrShed(farmer);
+  const currentDevId = farmer.assigned_device_id || (matched[0] ? matched[0].device_id : '');
+
+  const sortedDevices = [...(allDevicesData || [])].sort((a, b) => {
+    const rank = d => {
+      const isUnassigned = d.assignment_status !== 'ASSIGNED' && !d.farmer_id;
+      if (isUnassigned) return 0;
+      if (d.device_id === currentDevId) return 1;
+      return 2;
+    };
+    const rDiff = rank(a) - rank(b);
+    if (rDiff !== 0) return rDiff;
+    return (b.is_active ? 1 : 0) - (a.is_active ? 1 : 0);
+  });
+
+  const hasCurrentInList = currentDevId && sortedDevices.some(d => d.device_id === currentDevId);
+  let deviceOptions = '';
+  if (currentDevId && !hasCurrentInList) {
+    deviceOptions += `<option value="${escapeHtml(currentDevId)}" selected>${escapeHtml(currentDevId)} (Currently Assigned)</option>`;
+  }
+  deviceOptions += sortedDevices.map(d => {
+    const isUnassigned = d.assignment_status !== 'ASSIGNED' && !d.farmer_id;
+    const linkedFarmer = resolveFarmerForDevice(d);
+    const statusLabel = d.is_active ? 'ONLINE' : 'OFFLINE';
+    let assignLabel = `UNASSIGNED • ${statusLabel}`;
+    if (d.device_id === currentDevId || (linkedFarmer && linkedFarmer.id === farmer.id)) {
+      assignLabel = `Currently Assigned • ${statusLabel}`;
+    } else if (!isUnassigned) {
+      const ownerName = d.farmer_name || linkedFarmer?.full_name || linkedFarmer?.username || d.farmer_id || d.shed_id || 'Another Farmer';
+      assignLabel = `Assigned to ${ownerName} • ${statusLabel}`;
+    }
+    const selected = d.device_id === currentDevId ? 'selected' : '';
+    return `<option value="${escapeHtml(d.device_id)}" ${selected}>${escapeHtml(d.device_id)} (${escapeHtml(assignLabel)})</option>`;
+  }).join('');
+
+  const escFarmerId = escapeHtml(farmer.id);
+  const escCurDevId = escapeHtml(currentDevId);
+  const modalHtml = `
+    <form id="assignEsp32Form" onsubmit="handleAssignEsp32Submit(event, '${escFarmerId}')" style="display: flex; flex-direction: column; gap: 16px;">
+      <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-md); padding: 12px 14px; font-size: 0.83rem; line-height: 1.5;">
+        <div><strong>Farmer:</strong> ${escapeHtml(farmer.full_name || farmer.username)} <span style="color: var(--text-muted); font-family: var(--font-mono);">(${escFarmerId})</span></div>
+        <div><strong>Assigned Shed:</strong> <code style="font-family: var(--font-mono);">${escapeHtml(farmer.shed_id || `shed_${farmer.id}`)}</code></div>
+      </div>
+
+      <div class="form-group">
+        <label for="assignEsp32Select" style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Detected / Available ESP32 Controllers</label>
+        <select id="assignEsp32Select" class="form-control" style="width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-surface); font-family: var(--font-mono);">
+          <option value="">-- Select ESP32 Controller --</option>
+          ${deviceOptions}
+        </select>
+        <small style="color: var(--text-muted); font-size: 0.74rem; margin-top: 4px; display: block;">Unassigned ESP32 boards are listed first.</small>
+      </div>
+
+      <div class="form-group">
+        <label for="assignEsp32ManualInput" style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Or Enter Device ID Manually (Optional)</label>
+        <input type="text" id="assignEsp32ManualInput" class="form-control" value="" placeholder="e.g. ESP32-A1B2C3 or GW-ESP32-01" style="width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-surface); font-family: var(--font-mono); box-sizing: border-box;">
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--border-color); flex-wrap: wrap;">
+        <div>
+          ${currentDevId ? `<button type="button" class="btn btn-danger btn-sm" onclick="unassignDeviceFromFarmer('${escCurDevId}')">Unassign Current ESP32</button>` : ''}
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <button type="button" class="btn btn-skin" onclick="closeAppModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitAssignEsp32" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="link"></i> <span>Save Assignment</span>
+          </button>
+        </div>
+      </div>
+    </form>
+  `;
+
+  openAppModal(`Assign ESP32 Controller: ${farmer.full_name || farmer.username}`, modalHtml, 'md');
+}
+
+async function handleAssignEsp32Submit(event, farmerId) {
+  if (event && event.preventDefault) event.preventDefault();
+  const manualId = document.getElementById('assignEsp32ManualInput')?.value.trim() || '';
+  const selectedId = document.getElementById('assignEsp32Select')?.value.trim() || '';
+  const deviceId = manualId || selectedId;
+  const btn = document.getElementById('btnSubmitAssignEsp32');
+  await assignDeviceToFarmer(deviceId, farmerId, btn, '<i data-lucide="link"></i> <span>Save Assignment</span>');
+}
+
+async function openAssignDeviceToFarmerModal(deviceId) {
+  if (!Array.isArray(allFarmersData) || allFarmersData.length === 0) {
+    allFarmersData = await fetchFarmersListData();
+  }
+  const device = (allDevicesData || []).find(d => d.device_id === deviceId) || { device_id: deviceId };
+  const currentFarmer = resolveFarmerForDevice(device);
+  const currentFarmerId = device.farmer_id || currentFarmer?.id || '';
+
+  const farmerOptions = (allFarmersData || []).map(f => {
+    const selected = (f.id === currentFarmerId || f.username === currentFarmerId) ? 'selected' : '';
+    const label = `${f.full_name || f.username} (${f.shed_id || `shed_${f.id}`}) [${f.id}]`;
+    return `<option value="${escapeHtml(f.id)}" ${selected}>${escapeHtml(label)}</option>`;
+  }).join('');
+
+  const escDevId = escapeHtml(deviceId);
+  const modalHtml = `
+    <form id="assignDeviceFarmerForm" onsubmit="handleAssignDeviceToFarmerSubmit(event, '${escDevId}')" style="display: flex; flex-direction: column; gap: 16px;">
+      <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-md); padding: 12px 14px; font-size: 0.83rem; line-height: 1.5;">
+        <div><strong>ESP32 Device ID:</strong> <code style="font-family: var(--font-mono); font-weight: 700;">${escDevId}</code></div>
+        <div><strong>Status:</strong> ${escapeHtml(device.status || (device.is_active ? 'ONLINE' : 'OFFLINE'))}</div>
+      </div>
+
+      <div class="form-group">
+        <label for="assignDeviceFarmerSelect" style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Select Target Farmer *</label>
+        <select id="assignDeviceFarmerSelect" class="form-control" required style="width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-surface);">
+          <option value="">-- Choose Farmer --</option>
+          ${farmerOptions}
+        </select>
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--border-color); flex-wrap: wrap;">
+        <div>
+          ${currentFarmerId ? `<button type="button" class="btn btn-danger btn-sm" onclick="unassignDeviceFromFarmer('${escDevId}')">Unassign Device</button>` : ''}
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <button type="button" class="btn btn-skin" onclick="closeAppModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitAssignDeviceFarmer" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="user-check"></i> <span>Assign Farmer</span>
+          </button>
+        </div>
+      </div>
+    </form>
+  `;
+
+  openAppModal(`Assign ESP32 to Farmer: ${deviceId}`, modalHtml, 'md');
+}
+
+async function handleAssignDeviceToFarmerSubmit(event, deviceId) {
+  if (event && event.preventDefault) event.preventDefault();
+  const farmerId = document.getElementById('assignDeviceFarmerSelect')?.value.trim() || '';
+  const btn = document.getElementById('btnSubmitAssignDeviceFarmer');
+  await assignDeviceToFarmer(deviceId, farmerId, btn, '<i data-lucide="user-check"></i> <span>Assign Farmer</span>');
+}
+
+async function unassignDeviceFromFarmer(deviceId) {
+  const cleanDevId = (deviceId || '').trim();
+  if (!cleanDevId) return;
+
+  const dev = (allDevicesData || []).find(d => d.device_id === cleanDevId) || null;
+  const linkedFarmer = resolveFarmerForDevice(dev || { device_id: cleanDevId });
+  const nowIso = new Date().toISOString();
+
+  try {
+    let backendHandled = false;
+    try {
+      let res = await fetch(`${API_BASE_URL}/admin/devices/${encodeURIComponent(cleanDevId)}/unassign`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${adminToken}`,
+          'Content-Type': 'application/json'
+        }
+      });
+      if (res.status === 404 || res.status === 405) {
+        res = await fetch(`${API_BASE_URL}/admin/devices/${encodeURIComponent(cleanDevId)}/assign`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${adminToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ farmer_id: null, shed_id: null, unassign: true })
+        });
+      }
+      if (res.ok) backendHandled = true;
+    } catch (_) {}
+
+    if (window.SetuFirebase && SetuFirebase.isAvailable) {
+      await SetuFirebase.db.collection('devices').doc(cleanDevId).set({
+        assigned_farmer_id: null,
+        assigned_farmer_name: null,
+        farmer_id: null,
+        owner_farmer_id: null,
+        farmer_name: null,
+        shed_id: null,
+        farm_name: null,
+        assignment_status: 'UNASSIGNED',
+        updated_at: nowIso
+      }, { merge: true });
+
+      const targetFarmerIds = new Set();
+      if (dev?.assigned_farmer_id) targetFarmerIds.add(dev.assigned_farmer_id);
+      if (dev?.farmer_id) targetFarmerIds.add(dev.farmer_id);
+      if (dev?.owner_farmer_id) targetFarmerIds.add(dev.owner_farmer_id);
+      if (linkedFarmer?.id) targetFarmerIds.add(linkedFarmer.id);
+      for (const fid of targetFarmerIds) {
+        await SetuFirebase.db.collection('users').doc(fid).set({
+          assigned_device_id: null,
+          updated_at: nowIso
+        }, { merge: true });
+      }
+    } else if (!backendHandled) {
+      throw new Error('Could not reach server to unassign device');
+    }
+
+    closeAppModal();
+    showToast(`ESP32 ${cleanDevId} is now unassigned`, 'info');
+    await Promise.all([loadFarmers(), loadDevices()]);
+  } catch (err) {
+    showToast(`Failed to unassign ESP32: ${err.message}`, 'error');
+  }
+}
+
 async function loadDevices() {
   const tbody = document.getElementById('devicesTableBody');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; padding: 24px;">Loading IoT gateways...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="11" style="text-align: center; padding: 24px;">Loading IoT gateways...</td></tr>';
 
   try {
-    let devices = [];
-    // 1. Primary from /admin/devices endpoint
-    try {
-      const res = await fetch(`${API_BASE_URL}/admin/devices`, { headers: { 'Authorization': `Bearer ${adminToken}` } });
-      if (res.ok) {
-        devices = await res.json();
-      }
-    } catch (_) {}
-
-    // 2. Direct Firestore fallback for devices if API returned nothing
-    if ((!devices || devices.length === 0) && window.SetuFirebase && SetuFirebase.isAvailable) {
-      try {
-        const snap = await SetuFirebase.db.collection('devices').get();
-        if (!snap.empty) {
-          devices = snap.docs.map(d => {
-            const data = d.data();
-            return {
-              device_id: data.device_id || d.id,
-              device_name: data.device_name || 'Setu Industrial Gateway Node',
-              shed_id: data.shed_id || 'shed_01',
-              farm_name: data.farm_name || data.shed_name || data.shed_id,
-              status: data.status || 'ONLINE',
-              is_active: data.status === 'ONLINE',
-              firmware_version: data.firmware_version || 'v2.4.1-prod',
-              auth_mode: data.auth_mode || 'mTLS + ECC608',
-              last_seen_at: data.last_seen_at || null
-            };
-          });
-        }
-      } catch (fe) {
-        console.warn('Firestore loadDevices fallback notice:', fe);
-      }
+    const tasks = [fetchDevicesListData()];
+    if (!Array.isArray(allFarmersData) || allFarmersData.length === 0) {
+      tasks.push(fetchFarmersListData().then(f => {
+        if (f && f.length > 0) allFarmersData = f;
+      }));
     }
-
-    // 3. Fallback to /admin/sheds if devices list still empty
-    if (!devices || devices.length === 0) {
-      try {
-        const res = await fetch(`${API_BASE_URL}/admin/sheds`, { headers: { 'Authorization': `Bearer ${adminToken}` } });
-        if (res.ok) {
-          const sheds = await res.json();
-          devices = sheds.map(s => ({
-            device_id: `GW-ESP32-${(s.shed_id || 'SHED_01').toUpperCase()}`,
-            device_name: 'Setu Industrial Gateway Node',
-            shed_id: s.shed_id || 'shed_01',
-            farm_name: s.farm_name || s.shed_name || s.shed_id,
-            status: s.status || (s.is_active ? 'ONLINE' : 'OFFLINE'),
-            is_active: s.is_active !== false,
-            firmware_version: 'v2.4.1-prod',
-            auth_mode: 'mTLS + ECC608',
-            last_seen_at: s.last_seen_at || null
-          }));
-        }
-      } catch (_) {}
-    }
+    const [devices] = await Promise.all(tasks);
 
     if (!devices || devices.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; padding: 28px; color: var(--text-muted);">No IoT devices registered yet. Real gateways will appear when provisioned.</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="11">
+        <div class="honest-empty-state">
+          <i data-lucide="cpu"></i>
+          <h4>No ESP32 Controllers Online</h4>
+          <p>No ESP32 controllers have reported online yet. Connect an ESP32 to Wi-Fi to auto-register it here.</p>
+        </div>
+      </td></tr>`;
       if (window.SetuTableManager) SetuTableManager.syncTable('devicesTable');
+      if (window.lucide) lucide.createIcons();
       return;
     }
 
-    tbody.innerHTML = devices.map((d, idx) => {
-      const devId = d.device_id || `GW-ESP32-${(d.shed_id || 'NODE').toUpperCase()}`;
-      const devName = d.device_name || 'Setu Industrial Gateway Node';
-      const shedDisplay = d.farm_name || d.shed_id || 'shed_01';
+    tbody.innerHTML = devices.map(d => {
+      const devId = d.device_id;
+      const devName = d.device_name || 'Setu ESP32 Controller';
+      const linkedFarmer = resolveFarmerForDevice(d);
+      const farmerId = d.farmer_id || d.owner_farmer_id || linkedFarmer?.id || null;
+      const farmerName = d.farmer_name || linkedFarmer?.full_name || linkedFarmer?.username || null;
+      const isAssigned = Boolean(farmerId) || d.assignment_status === 'ASSIGNED';
+      const shedDisplay = isAssigned ? (d.farm_name || d.shed_id || linkedFarmer?.shed_id || '--') : '--';
       const fw = d.firmware_version || 'v2.4.1-prod';
       const auth = d.auth_mode || 'mTLS + ECC608';
       const isOnline = d.status === 'ONLINE' || d.is_active === true;
       const statusText = d.status || (isOnline ? 'ONLINE' : 'OFFLINE');
       const lastSeen = d.last_seen_at ? new Date(d.last_seen_at).toLocaleTimeString() : 'Never';
+      const escDevId = escapeHtml(devId);
+
+      const farmerCellHtml = (farmerName || farmerId)
+        ? `<div>
+             <div style="font-weight: 700;">${escapeHtml(farmerName || farmerId)}</div>
+             <div style="font-size: 0.72rem; color: var(--text-muted); font-family: var(--font-mono);">${escapeHtml(farmerId || '')}</div>
+           </div>`
+        : `<span style="color: var(--text-muted); font-style: italic;">Unassigned</span>`;
+
+      const assignmentBadge = `<span class="badge ${isAssigned ? 'badge-success' : 'badge-warning'}">${isAssigned ? 'ASSIGNED' : 'UNASSIGNED'}</span>`;
 
       return `
-        <tr data-id="dev_${escapeHtml(devId)}">
+        <tr data-id="dev_${escDevId}">
           <td class="td-bulk-select" style="text-align: center;">
-            <input type="checkbox" class="row-select-checkbox" data-row-id="dev_${escapeHtml(devId)}" aria-label="Select Device" onchange="SetuTableManager.handleRowCheck('devicesTable', 'dev_${escapeHtml(devId)}', this)">
+            <input type="checkbox" class="row-select-checkbox" data-row-id="dev_${escDevId}" aria-label="Select Device" onchange="SetuTableManager.handleRowCheck('devicesTable', 'dev_${escDevId}', this)">
           </td>
-          <td style="font-family: var(--font-mono); font-weight: 700;">${escapeHtml(devId)}</td>
+          <td style="font-family: var(--font-mono); font-weight: 700;">${escDevId}</td>
           <td style="font-weight: 600;">${escapeHtml(devName)}</td>
+          <td>${farmerCellHtml}</td>
           <td>${escapeHtml(shedDisplay)}</td>
+          <td>${assignmentBadge}</td>
           <td style="font-family: var(--font-mono); font-size: 0.78rem;">${escapeHtml(fw)}</td>
           <td><span class="badge badge-info">${escapeHtml(auth)}</span></td>
-          <td><span class="badge ${isOnline ? 'badge-success' : 'badge-danger'}">${escapeHtml(statusText)}</span></td>
-          <td style="font-size: 0.78rem;">${lastSeen}</td>
+          <td><span class="badge ${isOnline ? 'badge-success' : 'badge-neutral'}">${escapeHtml(statusText)}</span></td>
+          <td style="font-size: 0.78rem;">${escapeHtml(lastSeen)}</td>
           <td>
-            <button type="button" class="btn btn-outline btn-xs" onclick="rebootDevice('${escapeHtml(devId)}')">Reboot</button>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-primary btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignDeviceToFarmerModal('${escDevId}')">Assign Farmer</button>
+              <button type="button" class="btn btn-outline btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="rebootDevice('${escDevId}')">Reboot</button>
+              ${isAssigned ? `<button type="button" class="btn btn-danger btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="unassignDeviceFromFarmer('${escDevId}')">Unassign</button>` : ''}
+            </div>
           </td>
         </tr>
       `;
@@ -11314,17 +11766,16 @@ async function loadDevices() {
     if (window.SetuTableManager) SetuTableManager.syncTable('devicesTable');
     if (window.lucide) lucide.createIcons();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--rose); padding: 20px;">Failed to load devices: ${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="11" style="text-align: center; color: var(--rose); padding: 20px;">Failed to load devices: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
 async function openProvisionDeviceModal() {
-  let shedOptions = `
-    <option value="shed_01">Shed 01 - Mandya Cluster (shed_01)</option>
-    <option value="shed_02">Shed 02 - Ramanagara Hub (shed_02)</option>
-    <option value="shed_03">Shed 03 - Kolar Silks (shed_03)</option>
-  `;
+  if (!Array.isArray(allFarmersData) || allFarmersData.length === 0) {
+    allFarmersData = await fetchFarmersListData();
+  }
 
+  let shedOptions = '';
   try {
     const res = await fetch(`${API_BASE_URL}/admin/sheds`, {
       headers: { 'Authorization': `Bearer ${adminToken}` }
@@ -11343,7 +11794,13 @@ async function openProvisionDeviceModal() {
     console.warn('Could not load dynamic sheds for device modal:', e);
   }
 
-  const defaultDevId = `GW-ESP32-SHED_${String(Math.floor(Math.random() * 900) + 100)}`;
+  const farmerOptions = (allFarmersData || []).map(f => `
+    <option value="${escapeHtml(f.id)}">
+      ${escapeHtml(f.full_name || f.username)} (${escapeHtml(f.shed_id || `shed_${f.id}`)})
+    </option>
+  `).join('');
+
+  const defaultDevId = `GW-ESP32-NODE_${String(Math.floor(Math.random() * 900) + 100)}`;
 
   const modalHtml = `
     <form id="provisionDeviceForm" onsubmit="handleProvisionDeviceSubmit(event)" style="display: flex; flex-direction: column; gap: 16px;">
@@ -11351,14 +11808,14 @@ async function openProvisionDeviceModal() {
         <i data-lucide="cpu" style="color: #10b981; width: 22px; height: 22px; margin-top: 2px; flex-shrink: 0;"></i>
         <div style="font-size: 0.82rem; color: var(--text-main); line-height: 1.45;">
           <strong>Industrial IoT Gateway Provisioning</strong><br>
-          Bind and authenticate edge telemetry sensors, climate micro-controllers (ESP32-S3), and automated relay actuators to a farmer's rearing shed.
+          Register a new ESP32 controller or gateway node. You may leave it unassigned now and link it to a farmer later.
         </div>
       </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
         <div class="form-group">
           <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Device Serial / Hardware ID *</label>
-          <input type="text" id="provDeviceId" class="form-control" value="${escapeHtml(defaultDevId)}" required style="font-family: var(--font-mono); font-weight: 600;" placeholder="e.g. GW-ESP32-SHED_04">
+          <input type="text" id="provDeviceId" class="form-control" value="${escapeHtml(defaultDevId)}" required style="font-family: var(--font-mono); font-weight: 600;" placeholder="e.g. ESP32-A1B2C3">
         </div>
 
         <div class="form-group">
@@ -11369,19 +11826,28 @@ async function openProvisionDeviceModal() {
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
         <div class="form-group">
-          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Assigned Rearing Shed *</label>
-          <select id="provShedSelect" class="form-control" required>
-            ${shedOptions}
+          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Assigned Farmer (Optional)</label>
+          <select id="provFarmerSelect" class="form-control">
+            <option value="">-- Leave Unassigned --</option>
+            ${farmerOptions}
           </select>
         </div>
 
         <div class="form-group">
-          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Firmware Image Release</label>
-          <input type="text" id="provFirmware" class="form-control" value="v2.4.1-prod" style="font-family: var(--font-mono);" placeholder="e.g. v2.4.1-prod">
+          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Assigned Rearing Shed (Optional)</label>
+          <select id="provShedSelect" class="form-control">
+            <option value="">-- Unassigned / Auto from Farmer --</option>
+            ${shedOptions}
+          </select>
         </div>
       </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
+        <div class="form-group">
+          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Firmware Image Release</label>
+          <input type="text" id="provFirmware" class="form-control" value="v2.4.1-prod" style="font-family: var(--font-mono);" placeholder="e.g. v2.4.1-prod">
+        </div>
+
         <div class="form-group">
           <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Security / Auth Mode</label>
           <select id="provAuthMode" class="form-control">
@@ -11391,19 +11857,22 @@ async function openProvisionDeviceModal() {
             <option value="API_KEY">Standard API Key</option>
           </select>
         </div>
+      </div>
 
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
         <div class="form-group">
           <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Pre-Shared Device Key / Token (Optional)</label>
           <input type="password" id="provDeviceKey" class="form-control" placeholder="Auto-generated if left blank" autocomplete="new-password">
         </div>
-      </div>
 
-      <div class="form-group">
-        <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Initial Connection State</label>
-        <select id="provStatus" class="form-control">
-          <option value="ONLINE" selected>ONLINE (Ready for Realtime Telemetry)</option>
-          <option value="PROVISIONED">PROVISIONED (Pending On-Site Installation)</option>
-        </select>
+        <div class="form-group">
+          <label style="font-size: 0.8rem; font-weight: 600; margin-bottom: 4px; display: block;">Initial Connection State</label>
+          <select id="provStatus" class="form-control">
+            <option value="ONLINE" selected>ONLINE (Ready for Realtime Telemetry)</option>
+            <option value="PROVISIONED">PROVISIONED (Pending On-Site Installation)</option>
+            <option value="OFFLINE">OFFLINE (Inventory / Pre-Provisioned)</option>
+          </select>
+        </div>
       </div>
 
       <div style="display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; padding-top: 14px; border-top: 1px solid var(--border-color);">
@@ -11429,14 +11898,21 @@ async function handleProvisionDeviceSubmit(event) {
 
   const deviceId = document.getElementById('provDeviceId')?.value.trim();
   const deviceName = document.getElementById('provDeviceName')?.value.trim() || 'Setu Industrial Gateway Node';
-  const shedId = document.getElementById('provShedSelect')?.value || 'shed_01';
+  const farmerId = document.getElementById('provFarmerSelect')?.value.trim() || null;
+  const matchedFarmer = farmerId
+    ? (allFarmersData || []).find(f => f.id === farmerId || f.username === farmerId)
+    : null;
+  let shedId = document.getElementById('provShedSelect')?.value.trim() || null;
+  if (!shedId && matchedFarmer) {
+    shedId = matchedFarmer.shed_id || `shed_${matchedFarmer.id}`;
+  }
   const firmwareVersion = document.getElementById('provFirmware')?.value.trim() || 'v2.4.1-prod';
   const authMode = document.getElementById('provAuthMode')?.value || 'mTLS + ECC608';
   const deviceKey = document.getElementById('provDeviceKey')?.value.trim() || null;
   const status = document.getElementById('provStatus')?.value || 'ONLINE';
 
-  if (!deviceId || !shedId) {
-    showToast('Device ID and Assigned Shed are required.', 'error');
+  if (!deviceId) {
+    showToast('Device ID is required.', 'error');
     if (btn) {
       btn.disabled = false;
       btn.innerHTML = '<i data-lucide="check"></i> <span>Complete Provisioning</span>';
@@ -11445,10 +11921,18 @@ async function handleProvisionDeviceSubmit(event) {
     return;
   }
 
+  const nowIso = new Date().toISOString();
+  const matchedFarmerName = matchedFarmer ? (matchedFarmer.full_name || matchedFarmer.username) : null;
   const payload = {
     device_id: deviceId,
     device_name: deviceName,
+    assigned_farmer_id: farmerId,
+    assigned_farmer_name: matchedFarmerName,
+    farmer_id: farmerId,
+    owner_farmer_id: farmerId,
+    farmer_name: matchedFarmerName,
     shed_id: shedId,
+    assignment_status: (farmerId || shedId) ? 'ASSIGNED' : 'UNASSIGNED',
     firmware_version: firmwareVersion,
     auth_mode: authMode,
     device_key: deviceKey,
@@ -11475,9 +11959,17 @@ async function handleProvisionDeviceSubmit(event) {
         await SetuFirebase.db.collection('devices').doc(deviceId).set({
           ...payload,
           id: deviceId,
-          last_seen_at: new Date().toISOString(),
-          created_at: new Date().toISOString()
+          last_seen_at: nowIso,
+          created_at: nowIso,
+          updated_at: nowIso
         }, { merge: true });
+        if (farmerId) {
+          await SetuFirebase.db.collection('users').doc(farmerId).set({
+            assigned_device_id: deviceId,
+            shed_id: shedId,
+            updated_at: nowIso
+          }, { merge: true });
+        }
       } catch (fe) {
         console.warn('Firestore direct write notice:', fe);
       }
@@ -11485,19 +11977,27 @@ async function handleProvisionDeviceSubmit(event) {
 
     showToast(`Hardware Node ${deviceId} successfully provisioned!`, 'success');
     closeAppModal();
-    loadDevices();
+    await Promise.all([loadDevices(), loadFarmers()]);
   } catch (err) {
     if (window.SetuFirebase && SetuFirebase.isAvailable) {
       try {
         await SetuFirebase.db.collection('devices').doc(deviceId).set({
           ...payload,
           id: deviceId,
-          last_seen_at: new Date().toISOString(),
-          created_at: new Date().toISOString()
+          last_seen_at: nowIso,
+          created_at: nowIso,
+          updated_at: nowIso
         }, { merge: true });
+        if (farmerId) {
+          await SetuFirebase.db.collection('users').doc(farmerId).set({
+            assigned_device_id: deviceId,
+            shed_id: shedId,
+            updated_at: nowIso
+          }, { merge: true });
+        }
         showToast(`Hardware Node ${deviceId} provisioned via cloud sync!`, 'success');
         closeAppModal();
-        loadDevices();
+        await Promise.all([loadDevices(), loadFarmers()]);
         return;
       } catch (_) {}
     }
@@ -11535,6 +12035,11 @@ async function rebootDevice(deviceId) {
 window.openProvisionDeviceModal = openProvisionDeviceModal;
 window.handleProvisionDeviceSubmit = handleProvisionDeviceSubmit;
 window.rebootDevice = rebootDevice;
+window.openAssignEsp32Modal = openAssignEsp32Modal;
+window.handleAssignEsp32Submit = handleAssignEsp32Submit;
+window.unassignDeviceFromFarmer = unassignDeviceFromFarmer;
+window.openAssignDeviceToFarmerModal = openAssignDeviceToFarmerModal;
+window.handleAssignDeviceToFarmerSubmit = handleAssignDeviceToFarmerSubmit;
 
 async function loadTasksQueue() {
   const tbody = document.getElementById('tasksTableBody');

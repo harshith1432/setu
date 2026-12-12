@@ -21,11 +21,14 @@ from app.services.db_service import (
     get_all_devices,
     register_device,
     create_device_command,
-    get_device_by_id
+    get_device_by_id,
+    assign_device_to_farmer,
+    unassign_device,
 )
 from app.services.rules_engine import sync_thresholds_from_db, STAGE_THRESHOLDS
 from app.services.telemetry_service import telemetry_service
 from app.services.firestore_service import firestore_service
+from app.services.iot_push_hub import iot_push_hub
 
 router = APIRouter(prefix="/admin", tags=["Super Admin"])
 
@@ -47,12 +50,21 @@ class EmergencyBypassPayload(BaseModel):
 
 class DeviceProvisionPayload(BaseModel):
     device_id: str
-    shed_id: str
+    shed_id: Optional[str] = None
+    farmer_id: Optional[str] = None
     device_name: Optional[str] = "Setu Industrial Gateway Node"
     firmware_version: Optional[str] = "v2.4.1-prod"
     auth_mode: Optional[str] = "mTLS + ECC608"
     device_key: Optional[str] = None
-    status: Optional[str] = "ONLINE"
+    status: Optional[str] = "OFFLINE"
+    mac_address: Optional[str] = None
+    ip_address: Optional[str] = None
+
+
+class DeviceAssignPayload(BaseModel):
+    farmer_id: Optional[str] = None
+    shed_id: Optional[str] = None
+    device_name: Optional[str] = None
 
 @router.get("/stats")
 def get_admin_dashboard_stats(admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "operations_manager", "technician", "analyst"]))):
@@ -148,9 +160,28 @@ def list_monitored_sheds(current_user: dict = Depends(get_current_user_payload))
 @router.get("/farmers")
 def list_enrolled_farmers(admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "operations_manager", "support", "sales", "analyst"]))) -> List[Dict[str, Any]]:
     farmers = get_all_farmers()
+    all_devs = get_all_devices()
+    devices_by_farmer: Dict[str, List[Dict[str, Any]]] = {}
+    for d in all_devs:
+        if d.get("assignment_status") == "ASSIGNED" and d.get("assigned_farmer_id"):
+            fid = str(d["assigned_farmer_id"])
+            devices_by_farmer.setdefault(fid, []).append(d)
+
     for f in farmers:
         f["is_active"] = (f.get("is_active") is not False)
         f.setdefault("status", "ACTIVE" if f["is_active"] else "SUSPENDED")
+        fid = str(f.get("id") or "")
+        assigned_devs = devices_by_farmer.get(fid, [])
+        if assigned_devs:
+            online_devs = [d for d in assigned_devs if d.get("ws_connected") or d.get("status") == "ONLINE"]
+            primary_dev = online_devs[0] if online_devs else assigned_devs[0]
+            f["assigned_device_id"] = primary_dev.get("device_id")
+            f["assigned_device_status"] = "ONLINE" if online_devs else "OFFLINE"
+            f["assigned_devices"] = assigned_devs
+        else:
+            f["assigned_device_id"] = None
+            f["assigned_device_status"] = "UNASSIGNED"
+            f["assigned_devices"] = []
     return farmers
 
 @router.get("/farmers/{farmer_id}")
@@ -546,7 +577,8 @@ def list_iot_devices(
     admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "operations_manager", "technician", "analyst"]))
 ):
     """
-    Returns list of all registered IoT hardware nodes & gateways across Firestore and PostgreSQL.
+    Returns list of real registered/connected IoT hardware nodes merged with live WebSocket status
+    and farmer assignment ownership.
     """
     return get_all_devices()
 
@@ -557,58 +589,137 @@ def provision_iot_device(
     admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "technician"]))
 ):
     """
-    Provisions and registers a new IoT hardware node or gateway for a rearing shed.
+    Provisions and registers a new IoT hardware node or gateway (optionally unassigned or assigned to a farmer).
     """
     device_id = payload.device_id.strip()
-    shed_id = payload.shed_id.strip()
-    if not device_id or not shed_id:
-        raise HTTPException(status_code=400, detail="device_id and shed_id are required.")
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required.")
 
+    shed_id = payload.shed_id.strip() if payload.shed_id and payload.shed_id.strip() else None
+    farmer_id = payload.farmer_id.strip() if payload.farmer_id and payload.farmer_id.strip() else None
     actor = admin_user.get("sub") or admin_user.get("username") or "admin"
 
-    # 1. Register in PostgreSQL database
+    resolved_farmer = None
+    if farmer_id:
+        resolved_farmer = get_user_by_id(farmer_id) or get_user_by_username(farmer_id)
+        if not resolved_farmer:
+            raise HTTPException(status_code=404, detail=f"Farmer '{farmer_id}' not found")
+        if not shed_id:
+            shed_id = resolved_farmer.get("shed_id")
+
     db_result = register_device(
         device_id=device_id,
         shed_id=shed_id,
         device_name=payload.device_name,
         device_key=payload.device_key,
         firmware_version=payload.firmware_version or "v2.4.1-prod",
-        auth_mode=payload.auth_mode or "mTLS + ECC608"
+        auth_mode=payload.auth_mode or "mTLS + ECC608",
+        status=payload.status or "OFFLINE",
+        mac_address=payload.mac_address,
+        ip_address=payload.ip_address,
+        assignment_status="ASSIGNED" if resolved_farmer else "UNASSIGNED",
+        assigned_farmer_id=resolved_farmer.get("id") if resolved_farmer else None,
+        assigned_farmer_name=(resolved_farmer.get("full_name") or resolved_farmer.get("username")) if resolved_farmer else None,
     )
 
-    # 2. Synchronize to Firestore
-    try:
-        if firestore_service.is_available:
-            firestore_service.save_device({
-                "device_id": device_id,
-                "id": device_id,
-                "shed_id": shed_id,
-                "device_name": payload.device_name or "Setu Industrial Gateway Node",
-                "firmware_version": payload.firmware_version or "v2.4.1-prod",
-                "auth_mode": payload.auth_mode or "mTLS + ECC608",
-                "status": payload.status or "ONLINE",
-                "provisioned_by": actor
-            })
-    except Exception as fe:
-        pass
+    if resolved_farmer:
+        db_result = assign_device_to_farmer(
+            device_id=device_id,
+            farmer_id=resolved_farmer["id"],
+            shed_id=shed_id,
+            device_name=payload.device_name,
+        ) or db_result
+        iot_push_hub.push_assigned_sync(device_id, db_result)
 
     log_audit(
         actor,
         "PROVISION_IOT_DEVICE",
-        f"Provisioned IoT device {device_id} assigned to shed {shed_id} ({payload.auth_mode})"
+        f"Provisioned IoT device {device_id} (shed={shed_id or 'UNASSIGNED'}, farmer={farmer_id or 'UNASSIGNED'})"
     )
 
     return {
         "status": "SUCCESS",
         "message": f"Hardware node {device_id} provisioned successfully",
-        "device": db_result or {
-            "device_id": device_id,
-            "shed_id": shed_id,
-            "device_name": payload.device_name or "Setu Industrial Gateway Node",
-            "firmware_version": payload.firmware_version or "v2.4.1-prod",
-            "auth_mode": payload.auth_mode or "mTLS + ECC608",
-            "status": payload.status or "ONLINE"
+        "device": db_result,
+    }
+
+
+@router.post("/devices/{device_id}/assign")
+def assign_iot_device(
+    device_id: str,
+    payload: DeviceAssignPayload,
+    admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "operations_manager", "technician"]))
+):
+    """
+    Exclusively assigns an ESP32 hardware device to a single farmer (and their shed) and
+    pushes ASSIGNED + current shed actuator state to the live ESP32 WebSocket if connected.
+    Passing empty/null farmer_id unassigns cleanly.
+    """
+    clean_device_id = device_id.strip()
+    actor = admin_user.get("sub") or admin_user.get("username") or "admin"
+
+    if not payload.farmer_id or not payload.farmer_id.strip():
+        unassigned = unassign_device(clean_device_id)
+        if not unassigned:
+            raise HTTPException(status_code=404, detail=f"Device '{clean_device_id}' not found")
+        iot_push_hub.push_unassigned_sync(clean_device_id)
+        log_audit(actor, "UNASSIGN_IOT_DEVICE", f"Unassigned IoT device {clean_device_id}")
+        return {
+            "status": "SUCCESS",
+            "message": f"Device {clean_device_id} unassigned cleanly",
+            "device": unassigned,
         }
+
+    farmer_ref = payload.farmer_id.strip()
+    farmer = get_user_by_id(farmer_ref) or get_user_by_username(farmer_ref)
+    if not farmer:
+        raise HTTPException(status_code=404, detail=f"Farmer '{farmer_ref}' not found")
+
+    assigned = assign_device_to_farmer(
+        device_id=clean_device_id,
+        farmer_id=farmer["id"],
+        shed_id=payload.shed_id,
+        device_name=payload.device_name,
+    )
+    if not assigned:
+        raise HTTPException(status_code=400, detail=f"Could not assign device '{clean_device_id}'")
+
+    pushed = iot_push_hub.push_assigned_sync(clean_device_id, assigned)
+    log_audit(
+        actor,
+        "ASSIGN_IOT_DEVICE",
+        f"Assigned IoT device {clean_device_id} exclusively to farmer {farmer.get('id')} (shed={assigned.get('shed_id')})"
+    )
+    return {
+        "status": "SUCCESS",
+        "message": f"Device {clean_device_id} assigned to {assigned.get('assigned_farmer_name')}",
+        "ws_pushed": pushed,
+        "device": assigned,
+    }
+
+
+@router.post("/devices/{device_id}/unassign")
+def unassign_iot_device(
+    device_id: str,
+    admin_user: dict = Depends(require_roles(["superadmin", "admin", "company_admin", "ceo", "operations_manager", "technician"]))
+):
+    """
+    Unassigns an ESP32 hardware device from its farmer/shed and immediately pushes
+    UNASSIGNED + all-OFF state to the live ESP32 WebSocket if connected.
+    """
+    clean_device_id = device_id.strip()
+    actor = admin_user.get("sub") or admin_user.get("username") or "admin"
+    unassigned = unassign_device(clean_device_id)
+    if not unassigned:
+        raise HTTPException(status_code=404, detail=f"Device '{clean_device_id}' not found")
+
+    pushed = iot_push_hub.push_unassigned_sync(clean_device_id)
+    log_audit(actor, "UNASSIGN_IOT_DEVICE", f"Unassigned IoT device {clean_device_id}")
+    return {
+        "status": "SUCCESS",
+        "message": f"Device {clean_device_id} unassigned cleanly",
+        "ws_pushed": pushed,
+        "device": unassigned,
     }
 
 

@@ -880,7 +880,12 @@ class FirestoreService:
         try:
             clean_updates = dict(updates)
             clean_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-            self._db.collection("users").document(user_id).set(clean_updates, merge=True)
+            doc_ref = self._db.collection("users").document(user_id)
+            if not doc_ref.get().exists:
+                resolved = self.get_user_by_username_or_phone(user_id)
+                if resolved and resolved.get("id"):
+                    doc_ref = self._db.collection("users").document(resolved["id"])
+            doc_ref.set(clean_updates, merge=True)
             return True
         except Exception as e:
             logger.warning("Firestore update_user_profile error: %s", e)
@@ -1002,7 +1007,7 @@ class FirestoreService:
         return None
 
     def update_shed_actuators(self, shed_id: str, actuator_state: Dict[str, Any]) -> bool:
-        """Merges actuators, is_auto_mode, and updated_at onto sheds/{shed_id} in Firestore."""
+        """Merges normalized actuators, is_auto_mode, owner metadata, and updated_at onto sheds/{shed_id} in Firestore."""
         if not self.is_available or not shed_id:
             return False
         try:
@@ -1013,12 +1018,30 @@ class FirestoreService:
             else:
                 actuators_map = {
                     k: actuator_state[k]
-                    for k in ("cooler", "motor", "fan", "heater", "light", "light_brightness")
+                    for k in ("cooler", "motor", "cooler_motor", "fan", "heater", "light", "light_brightness")
                     if k in actuator_state
                 }
 
-            if "cooler" in actuators_map and "motor" not in actuators_map:
-                actuators_map["motor"] = bool(actuators_map["cooler"])
+            if actuators_map:
+                cooler = bool(actuators_map.get("cooler") or actuators_map.get("cooler_motor") or actuators_map.get("motor") or False)
+                heater = bool(actuators_map.get("heater", False))
+                if cooler and heater:
+                    heater = False
+                light = bool(actuators_map.get("light", False))
+                lb = max(0, min(100, int(actuators_map.get("light_brightness", 0) or 0)))
+                if not light:
+                    lb = 0
+                elif lb == 0:
+                    lb = 35
+                actuators_map = {
+                    "cooler": cooler,
+                    "motor": cooler,
+                    "cooler_motor": cooler,
+                    "fan": bool(actuators_map.get("fan", False)),
+                    "heater": heater,
+                    "light": light,
+                    "light_brightness": lb,
+                }
 
             payload: Dict[str, Any] = {
                 "shed_id": shed_id,
@@ -1036,6 +1059,11 @@ class FirestoreService:
                 "light_lux_target",
                 "hardware_applied_state",
                 "last_device_sync_at",
+                "owner_farmer_id",
+                "farmer_id",
+                "assigned_device_id",
+                "updated_by",
+                "settings",
             ):
                 if field in actuator_state and actuator_state[field] is not None:
                     payload[field] = actuator_state[field]
@@ -1094,13 +1122,35 @@ class FirestoreService:
     # 7. DEVICES & HARDWARE NODES
     # =========================================================================
 
+    @staticmethod
+    def _normalize_device_doc(data: Dict[str, Any], doc_id: str = "") -> Dict[str, Any]:
+        """Normalizes a device document with ownership and live connectivity fields."""
+        res = dict(data or {})
+        d_id = res.get("device_id") or res.get("id") or doc_id
+        res["id"] = d_id
+        res["device_id"] = d_id
+        assigned_farmer_id = res.get("assigned_farmer_id") or None
+        res["assigned_farmer_id"] = assigned_farmer_id
+        res["assigned_farmer_name"] = res.get("assigned_farmer_name") if assigned_farmer_id else None
+        res["shed_id"] = res.get("shed_id") or None
+        res["assignment_status"] = res.get("assignment_status") or ("ASSIGNED" if assigned_farmer_id else "UNASSIGNED")
+        if not assigned_farmer_id:
+            res["assignment_status"] = "UNASSIGNED"
+        res.setdefault("mac_address", None)
+        res.setdefault("ip_address", None)
+        res["ws_connected"] = bool(res.get("ws_connected", False))
+        res.setdefault("last_online_signal_at", None)
+        res.setdefault("last_seen_at", None)
+        res.setdefault("status", "ONLINE" if res["ws_connected"] else "OFFLINE")
+        return res
+
     def get_all_devices(self) -> List[Dict[str, Any]]:
         """Retrieves all IoT nodes from Firestore."""
         if not self.is_available:
             return []
         try:
             docs = self._db.collection("devices").stream()
-            return [{"id": d.id, **d.to_dict()} for d in docs]
+            return [self._normalize_device_doc(d.to_dict() or {}, d.id) for d in docs]
         except Exception as e:
             logger.debug("Firestore get_all_devices error: %s", e)
             return []
@@ -1112,48 +1162,150 @@ class FirestoreService:
         try:
             doc = self._db.collection("devices").document(device_id).get()
             if doc.exists:
-                return {"id": doc.id, **doc.to_dict()}
+                return self._normalize_device_doc(doc.to_dict() or {}, doc.id)
             docs = list(self._db.collection("devices").where("device_id", "==", device_id).limit(1).stream())
             if docs:
-                return {"id": docs[0].id, **docs[0].to_dict()}
+                return self._normalize_device_doc(docs[0].to_dict() or {}, docs[0].id)
         except Exception as e:
             logger.debug("Firestore get_device error: %s", e)
         return None
 
     def save_device(self, device_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Registers or updates IoT device in Firestore."""
+        """Registers or updates IoT device in Firestore, persisting ownership and live socket metadata."""
         if not self.is_available:
             return None
         try:
-            d_id = device_data.get("id") or device_data.get("device_id") or f"dev_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-            data = dict(device_data)
+            d_id = device_data.get("device_id") or device_data.get("id") or f"dev_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+            data: Dict[str, Any] = {}
+            for k, v in dict(device_data).items():
+                data[k] = v.isoformat() if isinstance(v, datetime) else v
             data["id"] = d_id
             data["device_id"] = d_id
             now_iso = datetime.now(timezone.utc).isoformat()
             data.setdefault("created_at", now_iso)
             data["updated_at"] = now_iso
+            if "assigned_farmer_id" in data and not data["assigned_farmer_id"]:
+                data["assigned_farmer_id"] = None
+                data["assigned_farmer_name"] = None
+                data.setdefault("assignment_status", "UNASSIGNED")
+            elif data.get("assigned_farmer_id"):
+                data.setdefault("assignment_status", "ASSIGNED")
+            else:
+                data.setdefault("assignment_status", "UNASSIGNED")
+            data.setdefault("shed_id", None)
+            data.setdefault("mac_address", None)
+            data.setdefault("ip_address", None)
+            data["ws_connected"] = bool(data.get("ws_connected", False))
+            data.setdefault("last_online_signal_at", None)
+            data.setdefault("last_seen_at", None)
             self._db.collection("devices").document(d_id).set(data, merge=True)
-            return data
+            return self._normalize_device_doc(data, d_id)
         except Exception as e:
             logger.warning("Firestore save_device error: %s", e)
             return None
 
-    def update_device_heartbeat(self, device_id: str, seq: Optional[int] = None) -> bool:
+    def update_device_heartbeat(
+        self,
+        device_id: str,
+        seq: Optional[int] = None,
+        ip_address: Optional[str] = None,
+        ws_connected: Optional[bool] = None,
+        last_online_signal_at: Optional[str] = None,
+    ) -> bool:
         """Updates device last_seen_at timestamp and ONLINE status."""
         if not self.is_available or not device_id:
             return False
         try:
-            updates = {
+            doc_ref = self._db.collection("devices").document(device_id)
+            if not doc_ref.get().exists:
+                return False
+            now_iso = datetime.now(timezone.utc).isoformat()
+            updates: Dict[str, Any] = {
                 "status": "ONLINE",
-                "last_seen_at": datetime.now(timezone.utc).isoformat()
+                "last_seen_at": now_iso,
+                "updated_at": now_iso,
             }
             if seq is not None:
                 updates["last_sequence"] = seq
-            self._db.collection("devices").document(device_id).set(updates, merge=True)
+                updates["last_sequence_number"] = seq
+            if ip_address is not None:
+                updates["ip_address"] = ip_address
+            if ws_connected is not None:
+                updates["ws_connected"] = bool(ws_connected)
+            if last_online_signal_at is not None:
+                updates["last_online_signal_at"] = last_online_signal_at
+            doc_ref.set(updates, merge=True)
             return True
         except Exception as e:
             logger.debug("Firestore update_device_heartbeat notice: %s", e)
             return False
+
+    def mark_device_offline(self, device_id: str) -> bool:
+        """Marks an IoT device as OFFLINE and ws_connected=False in Firestore."""
+        if not self.is_available or not device_id:
+            return False
+        try:
+            doc_ref = self._db.collection("devices").document(device_id)
+            if not doc_ref.get().exists:
+                return False
+            now_iso = datetime.now(timezone.utc).isoformat()
+            doc_ref.set({
+                "status": "OFFLINE",
+                "ws_connected": False,
+                "updated_at": now_iso,
+            }, merge=True)
+            return True
+        except Exception as e:
+            logger.debug("Firestore mark_device_offline notice: %s", e)
+            return False
+
+    def assign_device(
+        self,
+        device_id: str,
+        farmer_id: Optional[str] = None,
+        farmer_name: Optional[str] = None,
+        shed_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Assigns or unassigns a device in Firestore.
+        When unassigning (farmer_id is None/empty), explicitly writes None/UNASSIGNED even with merge=True.
+        """
+        if not self.is_available or not device_id:
+            return None
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            doc_ref = self._db.collection("devices").document(device_id)
+            if not farmer_id:
+                updates: Dict[str, Any] = {
+                    "id": device_id,
+                    "device_id": device_id,
+                    "assigned_farmer_id": None,
+                    "assigned_farmer_name": None,
+                    "shed_id": None,
+                    "assignment_status": "UNASSIGNED",
+                    "updated_at": now_iso,
+                }
+            else:
+                updates = {
+                    "id": device_id,
+                    "device_id": device_id,
+                    "assigned_farmer_id": farmer_id,
+                    "assigned_farmer_name": farmer_name or farmer_id,
+                    "shed_id": shed_id,
+                    "assignment_status": "ASSIGNED",
+                    "updated_at": now_iso,
+                }
+                if device_name:
+                    updates["device_name"] = device_name
+            doc_ref.set(updates, merge=True)
+            snap = doc_ref.get()
+            if snap.exists:
+                return self._normalize_device_doc(snap.to_dict() or {}, snap.id)
+            return self._normalize_device_doc(updates, device_id)
+        except Exception as e:
+            logger.warning("Firestore assign_device error: %s", e)
+            return None
 
     # =========================================================================
     # 8. SHEDS, SUBSCRIPTIONS, TICKETS, ALERTS, INSTALLATIONS

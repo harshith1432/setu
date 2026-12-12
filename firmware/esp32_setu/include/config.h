@@ -32,16 +32,24 @@ constexpr uint32_t LIGHT_PWM_FREQ_HZ    = 5000;
 constexpr uint8_t  LIGHT_PWM_RES_BITS   = 8;
 constexpr int      DEFAULT_LIGHT_PWM    = 35;  // Matches Setu app default bulb brightness (%)
 
-// --- Serial & Timing Constants ---
+// --- Serial, Timing & Cloud WebSocket Constants ---
 constexpr uint32_t SERIAL_BAUD_RATE         = 115200;
 constexpr size_t   SERIAL_LINE_MAX_LEN      = 512;
 constexpr uint32_t SENSOR_POLL_INTERVAL_MS  = 2500;
 constexpr uint32_t SERIAL_TELEM_INTERVAL_MS = 3000;
-constexpr uint32_t HTTP_STATE_POLL_MS       = 1500;
-constexpr uint32_t HTTP_TELEM_POST_MS       = 5000;
 constexpr uint32_t WIFI_RETRY_INTERVAL_MS   = 15000;
-constexpr uint32_t HTTP_TIMEOUT_MS          = 2500;
+constexpr uint32_t SOFTAP_FALLBACK_DELAY_MS = 30000;
+constexpr uint32_t WS_HEARTBEAT_PING_MS     = 35000;
+constexpr uint32_t WS_HEARTBEAT_TIMEOUT_MS  = 10000;
+constexpr uint8_t  WS_HEARTBEAT_FAIL_COUNT  = 3;
+constexpr uint32_t WS_RECONNECT_INTERVAL_MS = 5000;
+constexpr uint32_t WS_TELEM_MIN_INTERVAL_MS = 30000;
 constexpr uint32_t INTERLOCK_DEADTIME_MS    = 20;
+
+// --- Cloud Endpoint & SoftAP Defaults (Public Non-Secret Values) ---
+constexpr const char* DEFAULT_API_BASE_URL = "https://setu-8vh9.onrender.com";
+constexpr const char* WS_ENDPOINT_PATH     = "/api/v1/iot/ws";
+constexpr const char* SOFTAP_SSID          = "Setu-ESP32-Setup";
 
 // --- Sensor Safe Fallbacks (when sensors are disconnected) ---
 constexpr float FALLBACK_TEMP_C       = 26.0f;

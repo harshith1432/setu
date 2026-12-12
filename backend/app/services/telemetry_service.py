@@ -20,6 +20,7 @@ from app.services.db_service import (
     create_device_command,
     acknowledge_device_command,
     update_device_heartbeat,
+    get_devices_by_shed,
     get_shed_settings,
     save_shed_settings,
 )
@@ -382,6 +383,7 @@ class TelemetryService:
         stage_name = STAGE_THRESHOLDS.get(current_stage, {}).get("name", f"Instar {current_stage}")
         farm_name = session.get("farm_name") or f"Shed {payload.shed_id.upper()}"
         region = session.get("region") or "Sericulture Shed"
+        assigned_device_id, device_online, assignment_status = self._resolve_shed_device_summary(payload.shed_id)
 
         overview = ShedOverview(
             shed_id=payload.shed_id,
@@ -405,6 +407,9 @@ class TelemetryService:
             air_quality_target=air_quality_target,
             light_lux_target=light_lux_target,
             photoperiod_mode=photo_mode,
+            assigned_device_id=assigned_device_id,
+            device_online=device_online,
+            assignment_status=assignment_status,
             last_updated=datetime.now(timezone.utc),
         )
 
@@ -617,6 +622,8 @@ class TelemetryService:
         session["temp_target"] = temp_target
         session["humidity_target"] = hum_target
 
+        assigned_device_id, device_online, assignment_status = self._resolve_shed_device_summary(shed_id)
+
         return ShedOverview(
             shed_id=shed_id,
             farm_name=farm_name,
@@ -640,8 +647,108 @@ class TelemetryService:
             air_quality_target=air_quality_target,
             light_lux_target=light_lux_target,
             photoperiod_mode=photo_mode,
+            assigned_device_id=assigned_device_id,
+            device_online=device_online,
+            assignment_status=assignment_status,
             last_updated=last_updated
         )
+
+    def _resolve_shed_device_summary(self, shed_id: str) -> tuple[Optional[str], bool, str]:
+        try:
+            assigned = get_devices_by_shed(shed_id)
+            if not assigned:
+                return (None, False, "UNASSIGNED")
+            online = [d for d in assigned if d.get("ws_connected") or d.get("status") == "ONLINE"]
+            primary = online[0] if online else assigned[0]
+            return (primary.get("device_id"), len(online) > 0, "ASSIGNED")
+        except Exception:
+            return (None, False, "UNASSIGNED")
+
+    def apply_cloud_shed_snapshot(self, shed_id: str, data: Dict[str, Any]) -> None:
+        """Applies a cloud Firestore shed snapshot into RAM cache without writing back to Firestore."""
+        session = self._get_or_create_shed(shed_id)
+        act_map = data.get("actuators")
+        if isinstance(act_map, dict):
+            cooler = bool(act_map.get("cooler") or act_map.get("cooler_motor") or act_map.get("motor") or False)
+            heater = bool(act_map.get("heater", False)) and not cooler
+            light = bool(act_map.get("light", False))
+            lb = max(0, min(100, int(act_map.get("light_brightness", 0) or 0))) if light else 0
+            session["actuators"] = ActuatorStates(
+                cooler=cooler,
+                motor=cooler,
+                fan=bool(act_map.get("fan", False)),
+                heater=heater,
+                light=light,
+                light_brightness=lb,
+            )
+        if "is_auto_mode" in data:
+            session["is_auto_mode"] = bool(data["is_auto_mode"])
+        if data.get("temp_target") is not None:
+            session["temp_target"] = float(data["temp_target"])
+        if data.get("humidity_target") is not None:
+            session["humidity_target"] = float(data["humidity_target"])
+        session["updated_at"] = data.get("updated_at") or datetime.now(timezone.utc).isoformat()
+
+    def _dispatch_shed_push_and_commands(
+        self,
+        *,
+        shed_id: str,
+        owner_farmer_id: Optional[str],
+        caller_user: Optional[str],
+        command_type: str,
+        command_payload: Dict[str, Any],
+        state_dict: Dict[str, Any],
+    ) -> None:
+        resolved_farmer_id = owner_farmer_id
+        if not resolved_farmer_id:
+            try:
+                farmers = get_farmers_by_shed_id(shed_id)
+                if farmers:
+                    resolved_farmer_id = farmers[0].get("id")
+            except Exception:
+                resolved_farmer_id = None
+
+        assigned_devices = get_devices_by_shed(shed_id, farmer_id=resolved_farmer_id)
+        if not assigned_devices:
+            create_device_command(
+                device_id=f"esp32_{shed_id}",
+                shed_id=shed_id,
+                requested_by=caller_user or "operator",
+                command_type=command_type,
+                command_payload=command_payload,
+            )
+            return
+
+        from app.services.iot_push_hub import iot_push_hub
+        for dev in assigned_devices:
+            dev_id = dev.get("device_id")
+            dev_farmer_id = dev.get("assigned_farmer_id")
+            if not dev_id or not dev_farmer_id:
+                continue
+            cmd = create_device_command(
+                device_id=dev_id,
+                shed_id=shed_id,
+                requested_by=caller_user or "operator",
+                command_type=command_type,
+                command_payload=command_payload,
+            )
+            ws_payload = iot_push_hub.build_set_state_payload(
+                device_id=dev_id,
+                farmer_id=dev_farmer_id,
+                shed_id=shed_id,
+                state=state_dict,
+                cmd_id=cmd.get("command_id"),
+                source="backend_rest",
+            )
+            iot_push_hub.push_to_device_sync(
+                dev_id,
+                ws_payload,
+                target_farmer_id=dev_farmer_id,
+                target_shed_id=shed_id,
+                cmd_id=cmd.get("command_id"),
+                enforce_ownership=True,
+                deduplicate=True,
+            )
 
     def update_setpoints(
         self,
@@ -653,7 +760,8 @@ class TelemetryService:
         air_quality_target: Optional[float] = None,
         light_lux_target: Optional[float] = None,
         light_brightness: Optional[int] = None,
-        caller_user: Optional[str] = "operator"
+        caller_user: Optional[str] = "operator",
+        farmer_id: Optional[str] = None,
     ) -> ShedOverview:
         session = self._hydrate_shed_from_firestore(shed_id)
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -673,10 +781,21 @@ class TelemetryService:
             current_act.light = val > 0
         current_act = self._normalize_actuators(current_act)
         session["actuators"] = current_act
+        actuator_snapshot = self._actuators_to_dict(current_act)
 
-        # Persist custom setpoints to in-memory store + Cloud Firestore
+        owner_farmer_id = farmer_id
+        if not owner_farmer_id:
+            try:
+                farmers = get_farmers_by_shed_id(shed_id)
+                if farmers:
+                    owner_farmer_id = farmers[0].get("id")
+            except Exception:
+                owner_farmer_id = None
+
+        # Persist custom setpoints to in-memory store + single atomic Cloud Firestore write
+        saved_cfg = None
         try:
-            save_shed_settings(
+            saved_cfg = save_shed_settings(
                 shed_id=shed_id,
                 is_advanced_mode=bool(is_advanced_mode),
                 is_auto_mode=bool(is_auto),
@@ -685,34 +804,39 @@ class TelemetryService:
                 custom_air_quality_target=air_quality_target or session.get("air_quality_target", 80.0),
                 custom_light_lux_target=light_lux_target or session.get("light_lux_target", 25.0),
                 custom_light_brightness=current_act.light_brightness,
-                updated_by=caller_user or "farmer"
+                updated_by=caller_user or "farmer",
+                sync_firestore=False,
             )
         except Exception as e:
             logger.warning("save_shed_settings error: %s", e)
 
-        # Merge updated actuator & auto-mode state onto Firestore sheds/{shed_id}
+        cloud_state = {
+            "actuators": actuator_snapshot,
+            "is_auto_mode": bool(is_auto),
+            "is_advanced_mode": bool(is_advanced_mode),
+            "temp_target": temp_target,
+            "humidity_target": hum_target,
+            "air_quality_target": session.get("air_quality_target", 80.0),
+            "light_lux_target": session.get("light_lux_target", 25.0),
+            "owner_farmer_id": owner_farmer_id,
+        }
+        if saved_cfg is not None:
+            cloud_state["settings"] = saved_cfg
+
+        # Merge updated actuator & auto-mode state onto Firestore sheds/{shed_id} FIRST
         try:
-            firestore_service.update_shed_actuators(
-                shed_id,
-                {
-                    "actuators": self._actuators_to_dict(current_act),
-                    "is_auto_mode": bool(is_auto),
-                    "is_advanced_mode": bool(is_advanced_mode),
-                    "temp_target": temp_target,
-                    "humidity_target": hum_target,
-                    "air_quality_target": session.get("air_quality_target", 80.0),
-                    "light_lux_target": session.get("light_lux_target", 25.0),
-                },
-            )
+            from app.services.iot_push_hub import iot_push_hub
+            iot_push_hub.mark_shed_cloud_state(shed_id, cloud_state)
+            firestore_service.update_shed_actuators(shed_id, cloud_state)
         except Exception as e:
             logger.debug("Firestore update_shed_actuators error: %s", e)
 
-        # Record command in safe lifecycle table for IoT nodes
+        # Record command in safe lifecycle table & push SET_STATE to assigned ESP32(s)
         try:
-            create_device_command(
-                device_id=f"esp32_{shed_id}",
+            self._dispatch_shed_push_and_commands(
                 shed_id=shed_id,
-                requested_by=caller_user or "operator",
+                owner_farmer_id=owner_farmer_id,
+                caller_user=caller_user,
                 command_type="SET_SETPOINTS",
                 command_payload={
                     "is_auto_mode": bool(is_auto),
@@ -722,7 +846,9 @@ class TelemetryService:
                     "air_quality_target": air_quality_target,
                     "light_lux_target": light_lux_target,
                     "light_brightness": light_brightness,
-                }
+                    **actuator_snapshot,
+                },
+                state_dict=cloud_state,
             )
         except Exception as e:
             logger.debug("create_device_command error: %s", e)
@@ -735,7 +861,8 @@ class TelemetryService:
         actuator: str,
         state: bool,
         value: Optional[int] = None,
-        caller_user: Optional[str] = "operator"
+        caller_user: Optional[str] = "operator",
+        farmer_id: Optional[str] = None,
     ) -> ShedOverview:
         session = self._hydrate_shed_from_firestore(shed_id)
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -772,10 +899,20 @@ class TelemetryService:
         session["actuators"] = current_act
         actuator_snapshot = self._actuators_to_dict(current_act)
 
-        # Keep shed_settings.is_auto_mode in sync so get_shed_overview preserves manual override
+        owner_farmer_id = farmer_id
+        if not owner_farmer_id:
+            try:
+                farmers = get_farmers_by_shed_id(shed_id)
+                if farmers:
+                    owner_farmer_id = farmers[0].get("id")
+            except Exception:
+                owner_farmer_id = None
+
+        # Keep shed_settings.is_auto_mode in sync & persist single atomic write to Cloud Firestore
+        saved_cfg = None
         try:
             existing_cfg = get_shed_settings(shed_id) or {}
-            save_shed_settings(
+            saved_cfg = save_shed_settings(
                 shed_id=shed_id,
                 is_advanced_mode=bool(existing_cfg.get("is_advanced_mode", session.get("is_advanced_mode", False))),
                 is_auto_mode=False,
@@ -785,37 +922,43 @@ class TelemetryService:
                 custom_light_lux_target=existing_cfg.get("custom_light_lux_target", session.get("light_lux_target", 25.0)),
                 custom_light_brightness=current_act.light_brightness,
                 updated_by=caller_user or "operator",
+                sync_firestore=False,
             )
         except Exception as e:
             logger.debug("save_shed_settings manual sync error: %s", e)
 
-        # Persist actuator state & manual mode to Cloud Firestore sheds/{shed_id}
+        cloud_state = {
+            "actuators": actuator_snapshot,
+            "is_auto_mode": False,
+            "temp_target": session.get("temp_target", 26.0),
+            "humidity_target": session.get("humidity_target", 75.0),
+            "owner_farmer_id": owner_farmer_id,
+        }
+        if saved_cfg is not None:
+            cloud_state["settings"] = saved_cfg
+
+        # Persist actuator state & manual mode to Cloud Firestore sheds/{shed_id} FIRST
         try:
-            firestore_service.update_shed_actuators(
-                shed_id,
-                {
-                    "actuators": actuator_snapshot,
-                    "is_auto_mode": False,
-                    "temp_target": session.get("temp_target", 26.0),
-                    "humidity_target": session.get("humidity_target", 75.0),
-                },
-            )
+            from app.services.iot_push_hub import iot_push_hub
+            iot_push_hub.mark_shed_cloud_state(shed_id, cloud_state)
+            firestore_service.update_shed_actuators(shed_id, cloud_state)
         except Exception as e:
             logger.debug("Firestore update_shed_actuators error: %s", e)
 
-        # Queue safe command in in-memory store + Firestore device_commands for hardware node
+        # Queue safe command & immediately push SET_STATE to assigned ESP32(s)
         try:
-            create_device_command(
-                device_id=f"esp32_{shed_id}",
+            self._dispatch_shed_push_and_commands(
                 shed_id=shed_id,
-                requested_by=caller_user or "operator",
+                owner_farmer_id=owner_farmer_id,
+                caller_user=caller_user,
                 command_type="SET_ACTUATOR",
                 command_payload={
                     "actuator": actuator,
                     "state": bool(state) if actuator != "light_brightness" else (current_act.light_brightness > 0),
                     "value": value,
                     **actuator_snapshot,
-                }
+                },
+                state_dict=cloud_state,
             )
         except Exception as e:
             logger.debug("create_device_command error: %s", e)
@@ -941,18 +1084,18 @@ class TelemetryService:
             session["updated_at"] = now_iso
 
         act_dict = self._actuators_to_dict(session.get("actuators", ActuatorStates()))
+        cloud_ack_state = {
+            "actuators": act_dict,
+            "is_auto_mode": bool(session.get("is_auto_mode", True)),
+            "hardware_applied_state": act_dict,
+            "last_device_sync_at": now_iso,
+            "temp_target": session.get("temp_target", 26.0),
+            "humidity_target": session.get("humidity_target", 75.0),
+        }
         try:
-            firestore_service.update_shed_actuators(
-                shed_id,
-                {
-                    "actuators": act_dict,
-                    "is_auto_mode": bool(session.get("is_auto_mode", True)),
-                    "hardware_applied_state": act_dict,
-                    "last_device_sync_at": now_iso,
-                    "temp_target": session.get("temp_target", 26.0),
-                    "humidity_target": session.get("humidity_target", 75.0),
-                },
-            )
+            from app.services.iot_push_hub import iot_push_hub
+            iot_push_hub.mark_shed_cloud_state(shed_id, cloud_ack_state)
+            firestore_service.update_shed_actuators(shed_id, cloud_ack_state)
         except Exception as e:
             logger.debug("Firestore report_device_state error: %s", e)
 

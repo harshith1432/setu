@@ -63,6 +63,9 @@ class ShedData {
   final double airQualityTarget;
   final double lightLuxTarget;
   final String photoperiodMode;
+  final String? assignedDeviceId;
+  final bool deviceOnline;
+  final String assignmentStatus;
   final DateTime lastUpdated;
 
   ShedData({
@@ -90,10 +93,16 @@ class ShedData {
     this.airQualityTarget = 80.0,
     this.lightLuxTarget = 25.0,
     this.photoperiodMode = 'DAY',
+    this.assignedDeviceId,
+    this.deviceOnline = false,
+    this.assignmentStatus = 'UNASSIGNED',
     required this.lastUpdated,
   });
 
   factory ShedData.fromJson(Map<String, dynamic> json) {
+    final rawDeviceId = json['assigned_device_id']?.toString().trim();
+    final resolvedDeviceId =
+        (rawDeviceId != null && rawDeviceId.isNotEmpty) ? rawDeviceId : null;
     return ShedData(
       shedId: json['shed_id'] ?? 'shed_01',
       farmName: json['farm_name'] ?? 'Green Valley Farm',
@@ -119,6 +128,10 @@ class ShedData {
       airQualityTarget: (json['air_quality_target'] as num?)?.toDouble() ?? 80.0,
       lightLuxTarget: (json['light_lux_target'] as num?)?.toDouble() ?? 25.0,
       photoperiodMode: json['photoperiod_mode'] ?? 'DAY',
+      assignedDeviceId: resolvedDeviceId,
+      deviceOnline: json['device_online'] == true,
+      assignmentStatus: json['assignment_status']?.toString() ??
+          (resolvedDeviceId != null ? 'ASSIGNED' : 'UNASSIGNED'),
       lastUpdated: DateTime.tryParse(json['last_updated'] ?? '') ?? DateTime.now(),
     );
   }
@@ -148,6 +161,10 @@ class ShedData {
     double? airQualityTarget,
     double? lightLuxTarget,
     String? photoperiodMode,
+    String? assignedDeviceId,
+    bool clearAssignedDevice = false,
+    bool? deviceOnline,
+    String? assignmentStatus,
     DateTime? lastUpdated,
   }) {
     return ShedData(
@@ -175,6 +192,11 @@ class ShedData {
       airQualityTarget: airQualityTarget ?? this.airQualityTarget,
       lightLuxTarget: lightLuxTarget ?? this.lightLuxTarget,
       photoperiodMode: photoperiodMode ?? this.photoperiodMode,
+      assignedDeviceId: clearAssignedDevice
+          ? null
+          : (assignedDeviceId ?? this.assignedDeviceId),
+      deviceOnline: deviceOnline ?? this.deviceOnline,
+      assignmentStatus: assignmentStatus ?? this.assignmentStatus,
       lastUpdated: lastUpdated ?? this.lastUpdated,
     );
   }

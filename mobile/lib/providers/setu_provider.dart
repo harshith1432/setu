@@ -232,6 +232,20 @@ class SetuProvider with ChangeNotifier {
       _batchId = prefs.getString('batch_id') ?? _batchId;
       _dflCapacity = prefs.getString('dfl_capacity') ?? _dflCapacity;
       _breed = prefs.getString('breed') ?? _breed;
+      final savedShedId = prefs.getString('shed_id');
+      final savedAssignedDeviceId = prefs.getString('assigned_device_id');
+      final hasSavedDevice =
+          savedAssignedDeviceId != null && savedAssignedDeviceId.trim().isNotEmpty;
+      _shedData = _shedData.copyWith(
+        shedId: (savedShedId != null && savedShedId.trim().isNotEmpty)
+            ? savedShedId.trim()
+            : _shedData.shedId,
+        farmName: _farmName,
+        region: _region,
+        assignedDeviceId: hasSavedDevice ? savedAssignedDeviceId.trim() : null,
+        clearAssignedDevice: !hasSavedDevice,
+        assignmentStatus: hasSavedDevice ? 'ASSIGNED' : 'UNASSIGNED',
+      );
       final lang = prefs.getString('preferred_language') ?? 'en';
       _locale = Locale(lang);
 
@@ -243,20 +257,17 @@ class SetuProvider with ChangeNotifier {
       if (_isLoggedIn && _authToken != null) {
         _apiService.getMe().then((me) {
           if (me != null) {
-            _userName = me['full_name'] ?? _userName;
-            _farmName = me['farm_name'] ?? _farmName;
-            _region = me['region'] ?? _region;
-            if (me['latitude'] != null) _latitude = (me['latitude'] as num).toDouble();
-            if (me['longitude'] != null) _longitude = (me['longitude'] as num).toDouble();
-            _batchId = me['batch_id'] ?? _batchId;
-            _dflCapacity = me['dfl_capacity'] ?? _dflCapacity;
-            _breed = me['breed'] ?? _breed;
-            final userShed = me['shed_id'] ?? _shedData.shedId;
-            _shedData = _shedData.copyWith(
-              shedId: userShed,
-              farmName: _farmName,
-              region: _region,
+            final prevShedId = _shedData.shedId;
+            applyUserSession(
+              me,
+              resetDeviceIfAbsent: me.containsKey('assigned_device_id'),
             );
+            if (_authToken != null) {
+              _saveSessionToPreferences(token: _authToken!, userMap: me);
+            }
+            if (_shedData.shedId != prevShedId) {
+              startAutoRefresh(interval: const Duration(seconds: 3));
+            }
             notifyListeners();
             refreshLiveWeather();
           }
@@ -341,19 +352,12 @@ class SetuProvider with ChangeNotifier {
     ).then((syncRes) {
       if (syncRes['success'] == true && syncRes['data'] != null) {
         final data = syncRes['data'];
-        final userMap = data['user'] ?? {};
+        final userMap = Map<String, dynamic>.from(data['user'] ?? {});
         _authToken = data['access_token'];
         _apiService.setToken(_authToken);
-        _userId = userMap['id'] ?? _userId;
-        _farmName = userMap['farm_name'] ?? _farmName;
-        _region = userMap['region'] ?? _region;
-        final userShed = userMap['shed_id'] ?? _shedData.shedId;
-        _shedData = _shedData.copyWith(
-          shedId: userShed,
-          farmName: _farmName,
-          region: _region,
-        );
+        applyUserSession(userMap);
         _saveSessionToPreferences(token: _authToken!, userMap: userMap);
+        startAutoRefresh(interval: const Duration(seconds: 3));
         notifyListeners();
         _syncTelemetryToBackend();
       }
@@ -366,6 +370,9 @@ class SetuProvider with ChangeNotifier {
       'phone': _userPhone,
       'farm_name': _farmName,
       'region': _region,
+      'shed_id': _shedData.shedId,
+      if (_shedData.assignedDeviceId != null)
+        'assigned_device_id': _shedData.assignedDeviceId,
       'batch_id': _batchId,
       'dfl_capacity': _dflCapacity,
       'breed': _breed,
@@ -541,19 +548,20 @@ class SetuProvider with ChangeNotifier {
         );
         if (syncRes['success'] == true && syncRes['data'] != null) {
           final data = syncRes['data'];
-          final userMap = data['user'] ?? {};
+          final userMap = Map<String, dynamic>.from(data['user'] ?? {});
           _authToken = data['access_token'];
           _apiService.setToken(_authToken);
           _isLoggedIn = true;
-          _userId = userMap['id'] ?? googleId;
-          _username = userMap['username'] ?? lookupKey;
-          _userName = userMap['full_name'] ?? googleName;
-          _userPhone = userMap['phone'] ?? '';
-          _farmName = userMap['farm_name'] ?? '';
-          _region = userMap['region'] ?? 'Local Rearing Shed';
-          _batchId = userMap['batch_id'] ?? '';
-          _dflCapacity = userMap['dfl_capacity'] ?? '';
-          _breed = userMap['breed'] ?? 'Double Hybrid (FC1 x FC2)';
+          _userId = googleId;
+          _username = lookupKey;
+          _userName = googleName;
+          _userPhone = '';
+          _farmName = '';
+          _region = 'Local Rearing Shed';
+          _batchId = '';
+          _dflCapacity = '';
+          _breed = 'Double Hybrid (FC1 x FC2)';
+          applyUserSession(userMap);
           await _saveSessionToPreferences(token: _authToken!, userMap: userMap);
           startAutoRefresh(interval: const Duration(seconds: 3));
           notifyListeners();
@@ -614,19 +622,20 @@ class SetuProvider with ChangeNotifier {
 
     if (syncRes['success'] == true && syncRes['data'] != null) {
       final data = syncRes['data'];
-      final userMap = data['user'] ?? {};
+      final userMap = Map<String, dynamic>.from(data['user'] ?? {});
       _authToken = data['access_token'];
       _apiService.setToken(_authToken);
       _isLoggedIn = true;
-      _userId = userMap['id'] ?? (googleId ?? 'usr_google');
-      _username = userMap['username'] ?? (email ?? phone.trim());
-      _userName = userMap['full_name'] ?? fullName.trim();
-      _userPhone = userMap['phone'] ?? phone.trim();
-      _farmName = userMap['farm_name'] ?? farmName.trim();
-      _region = userMap['region'] ?? 'Local Rearing Shed';
-      _batchId = userMap['batch_id'] ?? batchId.trim();
-      _dflCapacity = userMap['dfl_capacity'] ?? dflCapacity.trim();
-      _breed = userMap['breed'] ?? 'Double Hybrid (FC1 x FC2)';
+      _userId = googleId ?? 'usr_google';
+      _username = email ?? phone.trim();
+      _userName = fullName.trim();
+      _userPhone = phone.trim();
+      _farmName = farmName.trim();
+      _region = 'Local Rearing Shed';
+      _batchId = batchId.trim();
+      _dflCapacity = dflCapacity.trim();
+      _breed = 'Double Hybrid (FC1 x FC2)';
+      applyUserSession(userMap);
       _pendingGoogleUser = null;
       _pendingGoogleName = null;
       _pendingGoogleEmail = null;
@@ -852,6 +861,93 @@ class SetuProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  @visibleForTesting
+  void applyUserSession(
+    Map<String, dynamic> userMap, {
+    bool resetDeviceIfAbsent = true,
+  }) {
+    if (userMap['id'] != null && userMap['id'].toString().isNotEmpty) {
+      _userId = userMap['id'].toString();
+    }
+    if (userMap['username'] != null &&
+        userMap['username'].toString().isNotEmpty) {
+      _username = userMap['username'].toString();
+    }
+    if (userMap['full_name'] != null &&
+        userMap['full_name'].toString().isNotEmpty) {
+      _userName = userMap['full_name'].toString();
+    }
+    if (userMap['phone'] != null) {
+      _userPhone = userMap['phone'].toString();
+    }
+    if (userMap['farm_name'] != null &&
+        userMap['farm_name'].toString().isNotEmpty) {
+      _farmName = userMap['farm_name'].toString();
+    }
+    if (userMap['region'] != null && userMap['region'].toString().isNotEmpty) {
+      _region = userMap['region'].toString();
+    }
+    if (userMap['latitude'] != null) {
+      _latitude = (userMap['latitude'] as num).toDouble();
+    }
+    if (userMap['longitude'] != null) {
+      _longitude = (userMap['longitude'] as num).toDouble();
+    }
+    if (userMap['batch_id'] != null) {
+      _batchId = userMap['batch_id'].toString();
+    }
+    if (userMap['dfl_capacity'] != null) {
+      _dflCapacity = userMap['dfl_capacity'].toString();
+    }
+    if (userMap['breed'] != null && userMap['breed'].toString().isNotEmpty) {
+      _breed = userMap['breed'].toString();
+    }
+    if (userMap['preferred_language'] != null &&
+        userMap['preferred_language'].toString().isNotEmpty) {
+      _locale = Locale(userMap['preferred_language'].toString());
+    }
+
+    final rawShedId = userMap['shed_id']?.toString().trim();
+    final resolvedShedId = (rawShedId != null && rawShedId.isNotEmpty)
+        ? rawShedId
+        : _shedData.shedId;
+
+    final hasDeviceKey = userMap.containsKey('assigned_device_id');
+    final rawDevId = userMap['assigned_device_id']?.toString().trim();
+    final hasValidDev = rawDevId != null && rawDevId.isNotEmpty;
+
+    String? nextDeviceId = _shedData.assignedDeviceId;
+    bool clearDev = false;
+    bool nextOnline = _shedData.deviceOnline;
+    String nextAssignment = _shedData.assignmentStatus;
+
+    if (hasDeviceKey || resetDeviceIfAbsent) {
+      if (hasValidDev) {
+        nextDeviceId = rawDevId;
+        nextOnline = userMap['device_online'] == true;
+        nextAssignment =
+            userMap['assignment_status']?.toString() ?? 'ASSIGNED';
+      } else {
+        nextDeviceId = null;
+        clearDev = true;
+        nextOnline = false;
+        nextAssignment =
+            userMap['assignment_status']?.toString() ?? 'UNASSIGNED';
+      }
+    }
+
+    _shedData = _shedData.copyWith(
+      shedId: resolvedShedId,
+      farmName: _farmName,
+      region: _region,
+      assignedDeviceId: nextDeviceId,
+      clearAssignedDevice: clearDev,
+      deviceOnline: nextOnline,
+      assignmentStatus: nextAssignment,
+    );
+    notifyListeners();
+  }
+
   Future<void> _saveSessionToPreferences({
     required String token,
     required Map<String, dynamic> userMap,
@@ -874,6 +970,18 @@ class SetuProvider with ChangeNotifier {
     await prefs.setString('dfl_capacity', userMap['dfl_capacity'] ?? _dflCapacity);
     await prefs.setString('breed', userMap['breed'] ?? _breed);
     await prefs.setString('preferred_language', userMap['preferred_language'] ?? _locale.languageCode);
+    final rawShedId = userMap['shed_id']?.toString().trim();
+    final shedToSave =
+        (rawShedId != null && rawShedId.isNotEmpty) ? rawShedId : _shedData.shedId;
+    await prefs.setString('shed_id', shedToSave);
+    final devToSave = userMap.containsKey('assigned_device_id')
+        ? userMap['assigned_device_id']?.toString().trim()
+        : _shedData.assignedDeviceId;
+    if (devToSave != null && devToSave.isNotEmpty) {
+      await prefs.setString('assigned_device_id', devToSave);
+    } else {
+      await prefs.remove('assigned_device_id');
+    }
   }
 
   // --- Authenticated Server Login (SEC-03 & SEC-04 Hardened) ---
@@ -885,21 +993,11 @@ class SetuProvider with ChangeNotifier {
     final res = await _apiService.login(cleanUname, cleanPwd);
     if (res != null && res['access_token'] != null) {
       _authToken = res['access_token'];
-      final user = res['user'] ?? {};
+      final user = Map<String, dynamic>.from(res['user'] ?? {});
       _isLoggedIn = true;
-      _userId = user['id'] ?? _userId;
-      _username = user['username'] ?? cleanUname;
-      _userName = user['full_name'] ?? _userName;
-      _userPhone = user['phone'] ?? _userPhone;
-      _farmName = user['farm_name'] ?? _farmName;
-      _region = user['region'] ?? _region;
-      _batchId = user['batch_id'] ?? _batchId;
-      _dflCapacity = user['dfl_capacity'] ?? _dflCapacity;
-      _breed = user['breed'] ?? _breed;
-      if (user['preferred_language'] != null) {
-        _locale = Locale(user['preferred_language']);
-      }
-      
+      _username = cleanUname;
+      applyUserSession(user);
+
       await _saveSessionToPreferences(token: _authToken!, userMap: user);
       startAutoRefresh(interval: const Duration(seconds: 3));
       notifyListeners();
@@ -945,22 +1043,15 @@ class SetuProvider with ChangeNotifier {
     if (res['success'] == true && res['data'] != null) {
       final data = res['data'];
       _authToken = data['access_token'];
-      final user = data['user'] ?? {};
+      final user = Map<String, dynamic>.from(data['user'] ?? {});
       _isLoggedIn = true;
-      _userId = user['id'] ?? _userId;
-      _username = user['username'] ?? cleanUname;
-      _userName = user['full_name'] ?? fullName;
-      _userPhone = user['phone'] ?? phone;
-      _farmName = user['farm_name'] ?? _farmName;
-      _region = user['region'] ?? _region;
-      _batchId = user['batch_id'] ?? _batchId;
-      _dflCapacity = user['dfl_capacity'] ?? _dflCapacity;
-      _breed = user['breed'] ?? _breed;
-      if (user['preferred_language'] != null) {
-        _locale = Locale(user['preferred_language']);
-      }
+      _username = cleanUname;
+      _userName = fullName;
+      _userPhone = phone;
+      applyUserSession(user);
 
       await _saveSessionToPreferences(token: _authToken!, userMap: user);
+      startAutoRefresh(interval: const Duration(seconds: 3));
       notifyListeners();
       return (success: true, message: 'Welcome $_userName! Farm registered successfully.');
     }
@@ -973,6 +1064,12 @@ class SetuProvider with ChangeNotifier {
     _isLoggedIn = false;
     _authToken = null;
     _apiService.setToken(null);
+    _shedData = _shedData.copyWith(
+      shedId: 'shed_01',
+      clearAssignedDevice: true,
+      deviceOnline: false,
+      assignmentStatus: 'UNASSIGNED',
+    );
     try {
       await _secureStorage.delete(key: 'auth_token');
     } catch (_) {}
@@ -986,6 +1083,8 @@ class SetuProvider with ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('is_logged_in');
     await prefs.remove('auth_token');
+    await prefs.remove('shed_id');
+    await prefs.remove('assigned_device_id');
     await prefs.remove('registered_farmers_cache');
     stopAutoRefresh();
     notifyListeners();
@@ -1060,6 +1159,32 @@ class SetuProvider with ChangeNotifier {
     setAdvancedMode(!_isAdvancedMode);
   }
 
+  void _pushTargetsCloudFirst() {
+    _firestoreService.updateShedAutoMode(
+      shedId: _shedData.shedId,
+      isAutoMode: _isAutoMode,
+      actuators: _shedData.actuators,
+      farmerId: _userId,
+      deviceId: _shedData.assignedDeviceId,
+      isAdvancedMode: _isAdvancedMode,
+      tempTarget: _tempSetPoint,
+      humidityTarget: _humSetPoint,
+      airQualityTarget: _airQualitySetPoint,
+      lightLuxTarget: _lightLuxSetPoint,
+      lightBrightness: _lightBrightness,
+    );
+    _apiService.updateSetpoints(
+      _shedData.shedId,
+      _isAutoMode,
+      _tempSetPoint,
+      _humSetPoint,
+      isAdvancedMode: _isAdvancedMode,
+      airQualityTarget: _airQualitySetPoint,
+      lightLuxTarget: _lightLuxSetPoint,
+      lightBrightness: _lightBrightness,
+    );
+  }
+
   void setAdvancedMode(bool advanced) {
     markUserAction();
     _isAdvancedMode = advanced;
@@ -1069,7 +1194,27 @@ class SetuProvider with ChangeNotifier {
       _isAutoMode = true;
       _syncTargetsIntoShedData(isAutoMode: true);
     }
-    _apiService.updateSetpoints(
+    _pushTargetsCloudFirst();
+    notifyListeners();
+  }
+
+  Future<void> applySetpointsSettings() async {
+    markUserAction();
+    _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
+    await _firestoreService.updateShedAutoMode(
+      shedId: _shedData.shedId,
+      isAutoMode: _isAutoMode,
+      actuators: _shedData.actuators,
+      farmerId: _userId,
+      deviceId: _shedData.assignedDeviceId,
+      isAdvancedMode: _isAdvancedMode,
+      tempTarget: _tempSetPoint,
+      humidityTarget: _humSetPoint,
+      airQualityTarget: _airQualitySetPoint,
+      lightLuxTarget: _lightLuxSetPoint,
+      lightBrightness: _lightBrightness,
+    );
+    await _apiService.updateSetpoints(
       _shedData.shedId,
       _isAutoMode,
       _tempSetPoint,
@@ -1082,20 +1227,26 @@ class SetuProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> applySetpointsSettings() async {
+  Future<void> updateAdvancedTargets({
+    double? tempTarget,
+    double? humidityTarget,
+    double? airQualityTarget,
+    double? lightLuxTarget,
+    int? lightBrightness,
+  }) async {
     markUserAction();
-    _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
-    await _apiService.updateSetpoints(
-      _shedData.shedId,
-      _isAutoMode,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
-    notifyListeners();
+    if (tempTarget != null) _tempSetPoint = tempTarget.clamp(18.0, 35.0);
+    if (humidityTarget != null) _humSetPoint = humidityTarget.clamp(40.0, 95.0);
+    if (airQualityTarget != null) {
+      _airQualitySetPoint = airQualityTarget.clamp(50.0, 95.0);
+    }
+    if (lightLuxTarget != null) {
+      _lightLuxSetPoint = lightLuxTarget.clamp(5.0, 80.0);
+    }
+    if (lightBrightness != null) {
+      _lightBrightness = lightBrightness.clamp(0, 100);
+    }
+    await applySetpointsSettings();
   }
 
   void _syncTargetsIntoShedData({
@@ -1254,21 +1405,7 @@ class SetuProvider with ChangeNotifier {
     } else {
       _syncTargetsIntoShedData(isAutoMode: false);
     }
-    _apiService.updateSetpoints(
-      _shedData.shedId,
-      auto,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
-    _firestoreService.updateShedAutoMode(
-      shedId: _shedData.shedId,
-      isAutoMode: auto,
-      actuators: _shedData.actuators,
-    );
+    _pushTargetsCloudFirst();
     notifyListeners();
   }
 
@@ -1277,16 +1414,7 @@ class SetuProvider with ChangeNotifier {
     _tempSetPoint = (_tempSetPoint + delta).clamp(18.0, 35.0);
     _tempSetPoint = double.parse(_tempSetPoint.toStringAsFixed(1));
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
-    _apiService.updateSetpoints(
-      _shedData.shedId,
-      _isAutoMode,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
+    _pushTargetsCloudFirst();
     notifyListeners();
   }
 
@@ -1294,16 +1422,7 @@ class SetuProvider with ChangeNotifier {
     markUserAction();
     _humSetPoint = (_humSetPoint + delta).clamp(40.0, 95.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
-    _apiService.updateSetpoints(
-      _shedData.shedId,
-      _isAutoMode,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
+    _pushTargetsCloudFirst();
     notifyListeners();
   }
 
@@ -1325,16 +1444,7 @@ class SetuProvider with ChangeNotifier {
     markUserAction();
     _airQualitySetPoint = (_airQualitySetPoint + delta).clamp(50.0, 95.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
-    _apiService.updateSetpoints(
-      _shedData.shedId,
-      _isAutoMode,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
+    _pushTargetsCloudFirst();
     notifyListeners();
   }
 
@@ -1342,16 +1452,7 @@ class SetuProvider with ChangeNotifier {
     markUserAction();
     _lightLuxSetPoint = (_lightLuxSetPoint + delta).clamp(5.0, 80.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
-    _apiService.updateSetpoints(
-      _shedData.shedId,
-      _isAutoMode,
-      _tempSetPoint,
-      _humSetPoint,
-      isAdvancedMode: _isAdvancedMode,
-      airQualityTarget: _airQualitySetPoint,
-      lightLuxTarget: _lightLuxSetPoint,
-      lightBrightness: _lightBrightness,
-    );
+    _pushTargetsCloudFirst();
     notifyListeners();
   }
 
@@ -1371,12 +1472,6 @@ class SetuProvider with ChangeNotifier {
       isAutoMode: false,
       actuators: nextActuators,
     );
-    _apiService.manualActuatorOverride(
-      _shedData.shedId,
-      'light_brightness',
-      isLit,
-      value: _lightBrightness,
-    );
     _firestoreService.issueActuatorCommand(
       shedId: _shedData.shedId,
       actuator: 'light_brightness',
@@ -1385,6 +1480,14 @@ class SetuProvider with ChangeNotifier {
       isAutoMode: false,
       value: _lightBrightness,
       source: 'mobile_app',
+      farmerId: _userId,
+      deviceId: _shedData.assignedDeviceId,
+    );
+    _apiService.manualActuatorOverride(
+      _shedData.shedId,
+      'light_brightness',
+      isLit,
+      value: _lightBrightness,
     );
     notifyListeners();
   }
@@ -1465,12 +1568,6 @@ class SetuProvider with ChangeNotifier {
             : actuator == 'light'
                 ? nextLight
                 : nextFan;
-    _apiService.manualActuatorOverride(
-      _shedData.shedId,
-      actuator,
-      nextState,
-      value: actuator == 'light' ? nextBrightness : null,
-    );
     _firestoreService.issueActuatorCommand(
       shedId: _shedData.shedId,
       actuator: actuator,
@@ -1479,6 +1576,14 @@ class SetuProvider with ChangeNotifier {
       isAutoMode: false,
       value: actuator == 'light' ? nextBrightness : null,
       source: 'mobile_app',
+      farmerId: _userId,
+      deviceId: _shedData.assignedDeviceId,
+    );
+    _apiService.manualActuatorOverride(
+      _shedData.shedId,
+      actuator,
+      nextState,
+      value: actuator == 'light' ? nextBrightness : null,
     );
     _syncTelemetryToBackend();
     notifyListeners();
@@ -1509,6 +1614,13 @@ class SetuProvider with ChangeNotifier {
             outsideTemp: _liveWeather?.temperature ?? serverShed.outsideTemp,
             outsideHumidity: _liveWeather?.humidity ?? serverShed.outsideHumidity,
             region: (_region.isNotEmpty && _region != 'My Rearing Shed') ? _region : serverShed.region,
+            assignedDeviceId: serverShed.assignedDeviceId ?? _shedData.assignedDeviceId,
+            deviceOnline: serverShed.assignedDeviceId != null
+                ? serverShed.deviceOnline
+                : _shedData.deviceOnline,
+            assignmentStatus: serverShed.assignedDeviceId != null
+                ? serverShed.assignmentStatus
+                : _shedData.assignmentStatus,
             lastUpdated: DateTime.now(),
           );
           _lastSyncTime = DateTime.now();
@@ -1555,10 +1667,30 @@ class SetuProvider with ChangeNotifier {
         region: _region,
       );
 
+      Map<String, dynamic>? deviceStatus;
+      if (_isLoggedIn && (serverShed?.assignedDeviceId == null || !silent)) {
+        deviceStatus = await _apiService.getAssignedDevicesStatus();
+      }
+
       if (serverShed != null) {
         final outTemp = _liveWeather?.temperature ?? serverShed.outsideTemp;
         final outHum = _liveWeather?.humidity ?? serverShed.outsideHumidity;
         final reg = (_region.isNotEmpty && _region != 'My Rearing Shed') ? _region : serverShed.region;
+        final hasAuthoritativeDeviceStatus =
+            deviceStatus != null && deviceStatus.containsKey('assigned_device_id');
+        final mergedDevId = hasAuthoritativeDeviceStatus
+            ? deviceStatus['assigned_device_id']?.toString().trim()
+            : (serverShed.assignedDeviceId ?? _shedData.assignedDeviceId);
+        final hasMergedDev = mergedDevId != null && mergedDevId.isNotEmpty;
+        final mergedOnline = hasAuthoritativeDeviceStatus
+            ? (hasMergedDev && deviceStatus['device_online'] == true)
+            : (serverShed.assignedDeviceId != null
+                ? serverShed.deviceOnline
+                : _shedData.deviceOnline);
+        final mergedAssignment = deviceStatus?['assignment_status']?.toString() ??
+            (hasMergedDev
+                ? 'ASSIGNED'
+                : (hasAuthoritativeDeviceStatus ? 'UNASSIGNED' : serverShed.assignmentStatus));
 
         final isRecentAction = _lastUserActionTime != null &&
             DateTime.now().difference(_lastUserActionTime!) < const Duration(seconds: 4);
@@ -1579,6 +1711,10 @@ class SetuProvider with ChangeNotifier {
             outsideTemp: outTemp,
             outsideHumidity: outHum,
             region: reg,
+            assignedDeviceId: hasMergedDev ? mergedDevId : null,
+            clearAssignedDevice: !hasMergedDev,
+            deviceOnline: mergedOnline,
+            assignmentStatus: mergedAssignment,
             lastUpdated: DateTime.now(),
           );
         } else {
@@ -1595,11 +1731,25 @@ class SetuProvider with ChangeNotifier {
             isAutoMode: _isAutoMode,
             currentStage: _currentGrowthStage,
             actuators: _shedData.actuators,
+            assignedDeviceId: hasMergedDev ? mergedDevId : null,
+            clearAssignedDevice: !hasMergedDev,
+            deviceOnline: mergedOnline,
+            assignmentStatus: mergedAssignment,
             lastUpdated: DateTime.now(),
           );
         }
 
         _lastSyncTime = DateTime.now();
+      } else if (deviceStatus != null) {
+        final devId = deviceStatus['assigned_device_id']?.toString().trim();
+        final hasDev = devId != null && devId.isNotEmpty;
+        _shedData = _shedData.copyWith(
+          assignedDeviceId: hasDev ? devId : null,
+          clearAssignedDevice: !hasDev,
+          deviceOnline: deviceStatus['device_online'] == true,
+          assignmentStatus: deviceStatus['assignment_status']?.toString() ??
+              (hasDev ? 'ASSIGNED' : 'UNASSIGNED'),
+        );
       }
 
       if (!silent) {

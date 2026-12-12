@@ -269,7 +269,9 @@ def register(user_in: UserCreate, request: Request = None):
     assigned_role = "farmer"
 
     from app.services.db_service import get_next_available_shed_id
-    assigned_shed = user_in.shed_id or get_next_available_shed_id()
+    assigned_shed = user_in.shed_id
+    if not assigned_shed or (assigned_shed == "shed_01" and clean_username != "ramesh_farmer"):
+        assigned_shed = get_next_available_shed_id()
     user_id = f"usr_{uuid.uuid4().hex[:8]}"
 
     new_user_data = {
@@ -295,7 +297,8 @@ def register(user_in: UserCreate, request: Request = None):
         "status": "ACTIVE",
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    create_user(new_user_data)
+    created_user = create_user(new_user_data)
+    assigned_shed = (created_user.get("shed_id") if isinstance(created_user, dict) else None) or assigned_shed
 
     # 4. Provision isolated server session
     session_id = f"sess_{uuid.uuid4().hex}"
@@ -546,7 +549,9 @@ def google_sync(req: GoogleAuthRequest, request: Request = None):
 
     # Otherwise, brand new user registering with Google: strictly enrolled as a FARMER!
     from app.services.db_service import get_next_available_shed_id
-    assigned_shed = req.shed_id or get_next_available_shed_id()
+    assigned_shed = req.shed_id
+    if not assigned_shed or assigned_shed == "shed_01":
+        assigned_shed = get_next_available_shed_id()
     user_id = f"usr_{uuid.uuid4().hex[:8]}"
     username = clean_email or clean_phone or f"farmer_{uuid.uuid4().hex[:6]}"
 
@@ -573,7 +578,8 @@ def google_sync(req: GoogleAuthRequest, request: Request = None):
         "status": "ACTIVE",
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    create_user(new_user_data)
+    created_user = create_user(new_user_data)
+    assigned_shed = (created_user.get("shed_id") if isinstance(created_user, dict) else None) or assigned_shed
 
     session_id = f"sess_{uuid.uuid4().hex}"
     create_user_session(

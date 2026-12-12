@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from fastapi import FastAPI, Response, Request
@@ -6,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.routers import (
-    auth, sheds, telemetry, control, ai, admin, weather, voice,
+    auth, sheds, telemetry, control, ai, admin, weather, voice, iot,
     enterprise_platform, departments, roles_permissions, employees, payments
 )
 
@@ -143,9 +144,10 @@ app.include_router(departments.router, prefix=settings.API_V1_STR)
 app.include_router(roles_permissions.router, prefix=settings.API_V1_STR)
 app.include_router(employees.router, prefix=settings.API_V1_STR)
 app.include_router(payments.router, prefix=settings.API_V1_STR)
+app.include_router(iot.router, prefix=settings.API_V1_STR)
 
 @app.on_event("startup")
-def startup_db_init():
+async def startup_db_init():
     import logging
     log = logging.getLogger("main")
     
@@ -157,6 +159,23 @@ def startup_db_init():
         log.info("Startup automated database check completed successfully (engine status: %s).", pg_status)
     except Exception as e:
         log.error("Startup database check encountered an exception: %s", e)
+
+    # Bind active asyncio event loop & start Cloud-First Firestore real-time IoT watchers
+    try:
+        from app.services.iot_push_hub import iot_push_hub
+        iot_push_hub.set_event_loop(asyncio.get_running_loop())
+        iot_push_hub.start_firestore_watchers()
+    except Exception as e:
+        log.warning("Startup IoT push hub initialization notice: %s", e)
+
+
+@app.on_event("shutdown")
+async def shutdown_iot_hub():
+    try:
+        from app.services.iot_push_hub import iot_push_hub
+        iot_push_hub.stop_firestore_watchers()
+    except Exception:
+        pass
 
 # Mount Super Admin Web Application
 admin_web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "admin_web"))

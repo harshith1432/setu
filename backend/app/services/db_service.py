@@ -417,7 +417,7 @@ def _update_fallback_user(user_id: str, updates: Dict[str, Any]) -> Optional[Dic
                     break
             if matched_key and matched_key in users:
                 for k, v in updates.items():
-                    if v is not None:
+                    if v is not None or k in ("assigned_device_id",):
                         if isinstance(v, datetime):
                             v = v.isoformat()
                         users[matched_key][k] = v
@@ -781,7 +781,8 @@ def save_shed_settings(
     custom_air_quality_target: Optional[float] = 80.0,
     custom_light_lux_target: Optional[float] = 25.0,
     custom_light_brightness: Optional[int] = 0,
-    updated_by: Optional[str] = "farmer"
+    updated_by: Optional[str] = "farmer",
+    sync_firestore: bool = True,
 ) -> Dict[str, Any]:
     """Persists farmer custom setpoints in-memory + Firestore (or PostgreSQL) and updates cache."""
     clean_id = shed_id.strip().lower()
@@ -804,7 +805,7 @@ def save_shed_settings(
             _shed_settings_store[clean_id] = dict(res)
         with _user_cache_lock:
             _shed_settings_cache[clean_id] = (time.time() + USER_CACHE_TTL, dict(res))
-        if firestore_service.is_available:
+        if sync_firestore and firestore_service.is_available:
             try:
                 firestore_service.update_shed_settings(shed_id.strip(), dict(res))
             except Exception as e:
@@ -1015,6 +1016,20 @@ def get_farmers_by_shed_id(shed_id: str) -> List[Dict[str, Any]]:
         except Exception as e:
             logger.debug("Firestore get_farmers_by_shed_id notice: %s", e)
 
+    # Persistent local JSON fallback
+    try:
+        fb_users = _load_fallback_users()
+        fb_matched = [
+            dict(u) for u in fb_users.values()
+            if u.get("role") == "farmer" and (u.get("shed_id") or "").strip().lower() == clean_shed_id
+        ]
+        if fb_matched:
+            with _user_cache_lock:
+                _farmers_by_shed_cache[clean_shed_id] = (now + USER_CACHE_TTL, fb_matched)
+            return fb_matched
+    except Exception as e:
+        logger.debug("Fallback users get_farmers_by_shed_id notice: %s", e)
+
     # Fallback to canonical farmers
     canonical_matched = [f for f in CANONICAL_FARMERS_FALLBACK if (f.get("shed_id") or "").strip().lower() == clean_shed_id]
     if canonical_matched:
@@ -1036,18 +1051,72 @@ def set_user_whatsapp_verified(user_id_or_username: str, verified: bool = True) 
     invalidate_user_cache()
     return True
 
+_shed_alloc_lock = threading.RLock()
+
+
 def get_next_available_shed_id() -> str:
-    try:
-        with get_db_cursor(dict_cursor=True) as cursor:
-            cursor.execute("SELECT DISTINCT shed_id FROM users WHERE shed_id IS NOT NULL")
-            rows = cursor.fetchall()
-            existing_sheds = {r["shed_id"] if isinstance(r, dict) else r[0] for r in rows}
-            num = 1
-            while f"shed_{num:02d}" in existing_sheds:
-                num += 1
-            return f"shed_{num:02d}"
-    except Exception:
-        return "shed_01"
+    """
+    Allocates the next unique shed_XX across Firestore, users_store.json,
+    sheds_store.json, and PostgreSQL (when available) so every new farmer
+    receives a distinct shed even in USE_FIREBASE_ONLY mode.
+    """
+    with _shed_alloc_lock:
+        existing_sheds = {"shed_01"}
+
+        if is_postgres_available():
+            try:
+                with get_db_cursor(dict_cursor=True) as cursor:
+                    cursor.execute("SELECT DISTINCT shed_id FROM users WHERE shed_id IS NOT NULL")
+                    for r in cursor.fetchall():
+                        sid = r["shed_id"] if isinstance(r, dict) else r[0]
+                        if sid:
+                            existing_sheds.add(str(sid).strip().lower())
+            except Exception as pe:
+                logger.debug("Postgres shed scan notice: %s", pe)
+
+        # Inspect all farmers (Firestore + canonical/fallback)
+        try:
+            for farmer in get_all_farmers():
+                sid = farmer.get("shed_id")
+                if sid:
+                    existing_sheds.add(str(sid).strip().lower())
+        except Exception as fe:
+            logger.debug("get_all_farmers shed scan notice: %s", fe)
+
+        # Always inspect local users_store.json as well
+        try:
+            for u in _load_fallback_users().values():
+                if u.get("role", "farmer") == "farmer" and u.get("shed_id"):
+                    existing_sheds.add(str(u["shed_id"]).strip().lower())
+        except Exception as ue:
+            logger.debug("Fallback users shed scan notice: %s", ue)
+
+        # Inspect local sheds_store.json
+        try:
+            for s_key, s_val in _load_fallback_sheds().items():
+                if s_key:
+                    existing_sheds.add(str(s_key).strip().lower())
+                if isinstance(s_val, dict) and s_val.get("shed_id"):
+                    existing_sheds.add(str(s_val["shed_id"]).strip().lower())
+        except Exception as se:
+            logger.debug("Fallback sheds scan notice: %s", se)
+
+        # Inspect Firestore sheds collection if available
+        try:
+            if firestore_service.is_available and firestore_service.client is not None:
+                for doc in firestore_service.client.collection("sheds").stream():
+                    if doc.id:
+                        existing_sheds.add(str(doc.id).strip().lower())
+                    d_data = doc.to_dict() or {}
+                    if d_data.get("shed_id"):
+                        existing_sheds.add(str(d_data["shed_id"]).strip().lower())
+        except Exception as fse:
+            logger.debug("Firestore sheds scan notice: %s", fse)
+
+        num = 1
+        while f"shed_{num:02d}" in existing_sheds:
+            num += 1
+        return f"shed_{num:02d}"
 
 def create_user(user_data: Dict[str, Any]) -> Dict[str, Any]:
     created_at_val = user_data.get("created_at")
@@ -1125,6 +1194,19 @@ def create_user(user_data: Dict[str, Any]) -> Dict[str, Any]:
 
     # 3. Persistent fallback write
     _save_fallback_user(user_data)
+    if role == "farmer" and assigned_shed:
+        try:
+            existing_sheds = _load_fallback_sheds()
+            if assigned_shed not in existing_sheds:
+                _save_fallback_shed({
+                    "id": assigned_shed,
+                    "shed_id": assigned_shed,
+                    "name": user_data.get("farm_name") or f"Shed {assigned_shed.upper()}",
+                    "location": user_data.get("region") or "Sericulture Shed",
+                    "owner_farmer_id": user_data.get("id"),
+                })
+        except Exception:
+            pass
 
     # 4. Update in-memory user cache with generous TTL
     now = time.time()
@@ -1175,6 +1257,7 @@ def update_user_password(user_id: str, new_hashed_password: str, must_change_pas
     return True
 
 def update_user_profile(user_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    updates = dict(updates or {})
     # Always ensure user account remains active unless explicitly deactivated
     if "is_active" not in updates:
         updates["is_active"] = True
@@ -1196,7 +1279,7 @@ def update_user_profile(user_id: str, updates: Dict[str, Any]) -> Optional[Dict[
                 "full_name", "phone", "whatsapp_number", "whatsapp_verified",
                 "preferred_language", "farm_name", "region", "latitude", "longitude",
                 "shed_id", "batch_id", "dfl_capacity", "breed", "current_stage",
-                "official_email", "organization_id", "is_active"
+                "official_email", "organization_id", "is_active", "assigned_device_id"
             ]
             for k in allowed:
                 if k in updates and updates[k] is not None:
@@ -2060,9 +2143,129 @@ def get_telemetry_history_from_db(shed_id: str, limit: int = 50) -> List[Dict[st
 
 # --- Device Registry Operations ---
 
+FALLBACK_DEVICES_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data", "devices_store.json"))
+_fallback_devices_lock = threading.RLock()
+_devices_cache: Optional[List[Dict[str, Any]]] = None
+_devices_cache_exp: float = 0.0
+_devices_cache_lock = threading.RLock()
+
+
+def invalidate_device_cache() -> None:
+    global _devices_cache, _devices_cache_exp
+    with _devices_cache_lock:
+        _devices_cache = None
+        _devices_cache_exp = 0.0
+
+
+def _load_fallback_devices() -> Dict[str, Dict[str, Any]]:
+    try:
+        if os.path.exists(FALLBACK_DEVICES_FILE):
+            with open(FALLBACK_DEVICES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.debug("Could not read fallback devices file: %s", e)
+    return {}
+
+
+def _write_fallback_devices(devices_map: Dict[str, Dict[str, Any]]) -> None:
+    with _fallback_devices_lock:
+        try:
+            os.makedirs(os.path.dirname(FALLBACK_DEVICES_FILE), exist_ok=True)
+            with open(FALLBACK_DEVICES_FILE, "w", encoding="utf-8") as f:
+                json.dump(devices_map, f, indent=2)
+        except Exception as e:
+            logger.debug("Could not write fallback devices file: %s", e)
+
+
+def _save_fallback_device(device_data: Dict[str, Any]) -> None:
+    d_id = str(device_data.get("device_id") or device_data.get("id") or "").strip()
+    if not d_id:
+        return
+    with _fallback_devices_lock:
+        devices = _load_fallback_devices()
+        clean = {}
+        for k, v in device_data.items():
+            clean[k] = v.isoformat() if isinstance(v, datetime) else v
+        clean["id"] = d_id
+        clean["device_id"] = d_id
+        devices[d_id] = clean
+        _write_fallback_devices(devices)
+
+
+def sync_device_record_cache(device_data: Dict[str, Any]) -> None:
+    """Updates local persistent device store and invalidates L1 device cache."""
+    if not device_data:
+        return
+    _save_fallback_device(device_data)
+    invalidate_device_cache()
+
+
+def _get_live_hub_connection(device_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        from app.services.iot_push_hub import iot_push_hub
+        return iot_push_hub.get_live_connection_info(device_id)
+    except Exception:
+        return None
+
+
+def _normalize_device_record(raw: Dict[str, Any], device_id: Optional[str] = None) -> Dict[str, Any]:
+    d = dict(raw or {})
+    d_id = str(d.get("device_id") or d.get("id") or device_id or "").strip()
+    d["id"] = d_id
+    d["device_id"] = d_id
+    d["device_name"] = d.get("device_name") or f"ESP32 Node {d_id}"
+    assigned_farmer_id = d.get("assigned_farmer_id") or None
+    d["assigned_farmer_id"] = assigned_farmer_id
+    d["assigned_farmer_name"] = d.get("assigned_farmer_name") if assigned_farmer_id else None
+    d["shed_id"] = d.get("shed_id") or None
+    if assigned_farmer_id:
+        d["assignment_status"] = "ASSIGNED"
+    else:
+        d["assignment_status"] = "UNASSIGNED"
+    d.setdefault("mac_address", None)
+    d.setdefault("ip_address", None)
+    d.setdefault("firmware_version", "1.0.0")
+    d.setdefault("auth_mode", "API_KEY")
+    d.setdefault("last_online_signal_at", None)
+    d.setdefault("last_seen_at", None)
+    d.setdefault("created_at", None)
+    d.setdefault("updated_at", d.get("created_at"))
+
+    live_info = _get_live_hub_connection(d_id) if d_id else None
+    if live_info is not None:
+        d["ws_connected"] = True
+        d["status"] = "ONLINE"
+        d["is_active"] = True
+        if not d.get("mac_address") and live_info.get("mac_address"):
+            d["mac_address"] = live_info["mac_address"]
+        if not d.get("ip_address") and live_info.get("ip_address"):
+            d["ip_address"] = live_info["ip_address"]
+        if live_info.get("firmware_version"):
+            d["firmware_version"] = live_info["firmware_version"]
+    else:
+        d["ws_connected"] = False
+        d["status"] = d.get("status") or "OFFLINE"
+        d["is_active"] = (d["status"] == "ONLINE")
+    return d
+
+
+def _pick_fresher_device(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not a:
+        return dict(b) if b else None
+    if not b:
+        return dict(a) if a else None
+    ts_a = str(a.get("updated_at") or a.get("created_at") or "")
+    ts_b = str(b.get("updated_at") or b.get("created_at") or "")
+    newer, older = (b, a) if ts_b > ts_a else (a, b)
+    merged = dict(older)
+    merged.update(newer)
+    return merged
+
+
 def register_device(
     device_id: str,
-    shed_id: str,
+    shed_id: Optional[str] = None,
     device_name: Optional[str] = None,
     device_key: Optional[str] = None,
     firmware_version: str = "1.0.0",
@@ -2070,153 +2273,495 @@ def register_device(
     auth_mode: str = "API_KEY",
     **kwargs
 ) -> Dict[str, Any]:
-    """Registers an IoT hardware node or updates its metadata."""
-    key_hash = get_password_hash(device_key) if device_key else None
+    """
+    Registers an IoT hardware node or updates its metadata across devices_store.json,
+    Cloud Firestore, and PostgreSQL (when available). Preserves existing farmer/shed
+    assignment unless explicitly overridden.
+    """
+    clean_id = str(device_id).strip()
+    existing = get_device_by_id(clean_id) or {}
     now_dt = datetime.now(timezone.utc)
-    with get_db_cursor(commit=True, dict_cursor=True) as cursor:
-        cursor.execute("""
-        INSERT INTO devices (device_id, shed_id, device_name, device_key_hash, cert_fingerprint_sha256, auth_mode, firmware_version, status, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, 'ONLINE', %s)
-        ON CONFLICT (device_id) DO UPDATE SET
-            shed_id = EXCLUDED.shed_id,
-            device_name = COALESCE(EXCLUDED.device_name, devices.device_name),
-            device_key_hash = COALESCE(EXCLUDED.device_key_hash, devices.device_key_hash),
-            cert_fingerprint_sha256 = COALESCE(EXCLUDED.cert_fingerprint_sha256, devices.cert_fingerprint_sha256),
-            auth_mode = EXCLUDED.auth_mode,
-            firmware_version = EXCLUDED.firmware_version
-        RETURNING device_id, shed_id, device_name, firmware_version, status, cert_fingerprint_sha256, auth_mode, created_at;
-        """, (device_id, shed_id, device_name or f"Device {device_id}", key_hash, cert_fingerprint_sha256, auth_mode, firmware_version, now_dt))
-        row = cursor.fetchone()
-        return dict(row) if row else {}
+    now_iso = now_dt.isoformat()
+    key_hash = get_password_hash(device_key) if device_key else existing.get("device_key_hash")
+
+    if "assigned_farmer_id" in kwargs:
+        assigned_farmer_id = kwargs.get("assigned_farmer_id") or None
+    else:
+        assigned_farmer_id = existing.get("assigned_farmer_id") or None
+
+    if "assigned_farmer_name" in kwargs:
+        assigned_farmer_name = kwargs.get("assigned_farmer_name") if assigned_farmer_id else None
+    elif assigned_farmer_id and assigned_farmer_id == existing.get("assigned_farmer_id"):
+        assigned_farmer_name = existing.get("assigned_farmer_name")
+    elif assigned_farmer_id:
+        farmer_obj = get_user_by_id(assigned_farmer_id) or get_user_by_username(assigned_farmer_id)
+        assigned_farmer_name = (farmer_obj.get("full_name") or farmer_obj.get("username")) if farmer_obj else assigned_farmer_id
+    else:
+        assigned_farmer_name = None
+
+    if shed_id is not None and str(shed_id).strip():
+        resolved_shed_id = str(shed_id).strip()
+    elif "shed_id" in kwargs and kwargs.get("shed_id") is None:
+        resolved_shed_id = None
+    else:
+        resolved_shed_id = existing.get("shed_id") or None
+
+    if "assignment_status" in kwargs and kwargs.get("assignment_status"):
+        assignment_status = kwargs["assignment_status"]
+    else:
+        assignment_status = "ASSIGNED" if assigned_farmer_id else "UNASSIGNED"
+
+    record: Dict[str, Any] = {
+        "id": clean_id,
+        "device_id": clean_id,
+        "shed_id": resolved_shed_id,
+        "device_name": device_name or existing.get("device_name") or f"ESP32 Node {clean_id}",
+        "device_key_hash": key_hash,
+        "cert_fingerprint_sha256": cert_fingerprint_sha256 or existing.get("cert_fingerprint_sha256"),
+        "auth_mode": auth_mode or existing.get("auth_mode") or "API_KEY",
+        "firmware_version": firmware_version or existing.get("firmware_version") or "1.0.0",
+        "organization_id": kwargs.get("organization_id") or existing.get("organization_id") or "default_org",
+        "assigned_farmer_id": assigned_farmer_id,
+        "assigned_farmer_name": assigned_farmer_name,
+        "assignment_status": assignment_status,
+        "mac_address": kwargs.get("mac_address") if kwargs.get("mac_address") is not None else existing.get("mac_address"),
+        "ip_address": kwargs.get("ip_address") if kwargs.get("ip_address") is not None else existing.get("ip_address"),
+        "status": kwargs.get("status") or existing.get("status") or "ONLINE",
+        "ws_connected": bool(kwargs.get("ws_connected", existing.get("ws_connected", False))),
+        "last_online_signal_at": kwargs.get("last_online_signal_at") or existing.get("last_online_signal_at"),
+        "last_seen_at": kwargs.get("last_seen_at") or existing.get("last_seen_at") or now_iso,
+        "last_sequence_number": kwargs.get("sequence_number") if kwargs.get("sequence_number") is not None else existing.get("last_sequence_number"),
+        "created_at": existing.get("created_at") or now_iso,
+        "updated_at": now_iso,
+    }
+
+    _save_fallback_device(record)
+
+    if firestore_service.is_available:
+        try:
+            fs_payload = {k: v for k, v in record.items() if k != "device_key_hash"}
+            firestore_service.save_device(fs_payload)
+        except Exception as fe:
+            logger.debug("Firestore register_device notice: %s", fe)
+
+    if is_postgres_available():
+        try:
+            with get_db_cursor(commit=True, dict_cursor=True) as cursor:
+                cursor.execute("""
+                INSERT INTO devices (device_id, shed_id, device_name, device_key_hash, cert_fingerprint_sha256, auth_mode, firmware_version, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (device_id) DO UPDATE SET
+                    shed_id = EXCLUDED.shed_id,
+                    device_name = COALESCE(EXCLUDED.device_name, devices.device_name),
+                    device_key_hash = COALESCE(EXCLUDED.device_key_hash, devices.device_key_hash),
+                    cert_fingerprint_sha256 = COALESCE(EXCLUDED.cert_fingerprint_sha256, devices.cert_fingerprint_sha256),
+                    auth_mode = EXCLUDED.auth_mode,
+                    firmware_version = EXCLUDED.firmware_version,
+                    status = EXCLUDED.status
+                """, (clean_id, resolved_shed_id, record["device_name"], key_hash, record["cert_fingerprint_sha256"], record["auth_mode"], record["firmware_version"], record["status"], now_dt))
+        except Exception as pe:
+            logger.debug("Postgres register_device notice: %s", pe)
+
+    invalidate_device_cache()
+    return _normalize_device_record(record, clean_id)
 
 
 def get_device_by_id(device_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieves device registration metadata by device_id."""
-    with get_db_cursor(dict_cursor=True) as cursor:
-        cursor.execute("SELECT * FROM devices WHERE device_id = %s", (device_id,))
-        row = cursor.fetchone()
-        if row:
-            d = dict(row)
-            if isinstance(d.get("created_at"), datetime):
-                d["created_at"] = d["created_at"].isoformat()
-            if isinstance(d.get("last_seen_at"), datetime):
-                d["last_seen_at"] = d["last_seen_at"].isoformat()
-            return d
-    return None
+    """Retrieves device registration metadata by device_id across local store, Firestore, and PostgreSQL."""
+    clean_id = (device_id or "").strip()
+    if not clean_id:
+        return None
 
+    local_dev: Optional[Dict[str, Any]] = None
+    with _fallback_devices_lock:
+        devices = _load_fallback_devices()
+        if clean_id in devices:
+            local_dev = dict(devices[clean_id])
 
-def get_all_devices() -> List[Dict[str, Any]]:
-    """Lists all registered IoT hardware gateways and sensor nodes across Firestore, PostgreSQL, and canonical fallback."""
-    # 1. Primary from Firestore
-    try:
-        from app.services.firestore_service import firestore_service
-        if firestore_service.is_available:
-            fs_devs = firestore_service.get_all_devices()
-            if fs_devs and len(fs_devs) > 0:
-                for d in fs_devs:
-                    d.setdefault("device_id", d.get("id") or "GW-ESP32-NODE")
-                    d.setdefault("device_name", "Setu Industrial Gateway Node")
-                    d.setdefault("status", "ONLINE")
-                    d.setdefault("is_active", d.get("status") == "ONLINE")
-                return fs_devs
-    except Exception as fe:
-        logger.debug("Firestore get_all_devices error: %s", fe)
+    fs_dev: Optional[Dict[str, Any]] = None
+    if firestore_service.is_available:
+        try:
+            fs_dev = firestore_service.get_device(clean_id)
+        except Exception as fe:
+            logger.debug("Firestore get_device_by_id notice: %s", fe)
 
-    # 2. Secondary from PostgreSQL
+    pg_dev: Optional[Dict[str, Any]] = None
     if is_postgres_available():
         try:
             with get_db_cursor(dict_cursor=True) as cursor:
-                cursor.execute("""
-                    SELECT device_id, shed_id, device_name, firmware_version, status, 
-                           cert_fingerprint_sha256, auth_mode, last_seen_at, created_at 
-                    FROM devices 
-                    ORDER BY created_at ASC
-                """)
-                rows = cursor.fetchall()
-                if rows:
-                    res = []
-                    for r in rows:
+                cursor.execute("SELECT * FROM devices WHERE device_id = %s", (clean_id,))
+                row = cursor.fetchone()
+                if row:
+                    pg_dev = dict(row)
+                    if isinstance(pg_dev.get("created_at"), datetime):
+                        pg_dev["created_at"] = pg_dev["created_at"].isoformat()
+                    if isinstance(pg_dev.get("last_seen_at"), datetime):
+                        pg_dev["last_seen_at"] = pg_dev["last_seen_at"].isoformat()
+        except Exception as pe:
+            logger.debug("Postgres get_device_by_id notice: %s", pe)
+
+    merged = _pick_fresher_device(local_dev, fs_dev)
+    merged = _pick_fresher_device(merged, pg_dev)
+    if not merged:
+        return None
+    return _normalize_device_record(merged, clean_id)
+
+
+def get_all_devices() -> List[Dict[str, Any]]:
+    """
+    Lists all real registered/connected IoT hardware nodes across devices_store.json,
+    Firestore, and PostgreSQL (when available). Never invents fake devices.
+    """
+    global _devices_cache, _devices_cache_exp
+    now = time.time()
+    cached_list: Optional[List[Dict[str, Any]]] = None
+    with _devices_cache_lock:
+        if _devices_cache is not None and now < _devices_cache_exp:
+            cached_list = [dict(d) for d in _devices_cache]
+
+    if cached_list is None:
+        by_id: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Local persistent devices_store.json
+        with _fallback_devices_lock:
+            for d_id, raw in _load_fallback_devices().items():
+                if d_id:
+                    by_id[d_id] = dict(raw)
+
+        # 2. Firestore devices collection
+        try:
+            if firestore_service.is_available:
+                for fd in firestore_service.get_all_devices():
+                    d_id = str(fd.get("device_id") or fd.get("id") or "").strip()
+                    if not d_id:
+                        continue
+                    by_id[d_id] = _pick_fresher_device(by_id.get(d_id), fd) or dict(fd)
+        except Exception as fe:
+            logger.debug("Firestore get_all_devices error: %s", fe)
+
+        # 3. PostgreSQL (when available)
+        if is_postgres_available():
+            try:
+                with get_db_cursor(dict_cursor=True) as cursor:
+                    cursor.execute("""
+                        SELECT device_id, shed_id, device_name, firmware_version, status,
+                               cert_fingerprint_sha256, auth_mode, last_seen_at, created_at
+                        FROM devices
+                        ORDER BY created_at DESC
+                    """)
+                    for r in cursor.fetchall():
                         d = dict(r)
                         if isinstance(d.get("created_at"), datetime):
                             d["created_at"] = d["created_at"].isoformat()
                         if isinstance(d.get("last_seen_at"), datetime):
                             d["last_seen_at"] = d["last_seen_at"].isoformat()
-                        d["id"] = f"dev_{d['device_id'].lower().replace('-', '_')}"
-                        d["is_active"] = (d.get("status") == "ONLINE")
-                        res.append(d)
-                    return res
-        except Exception as pe:
-            logger.debug("PostgreSQL get_all_devices error: %s", pe)
+                        d_id = str(d.get("device_id") or "").strip()
+                        if d_id:
+                            by_id[d_id] = _pick_fresher_device(by_id.get(d_id), d) or d
+            except Exception as pe:
+                logger.debug("PostgreSQL get_all_devices error: %s", pe)
 
-    # 3. Canonical Fallback derived from fleet sheds
-    default_devs = [
-        {
-            "id": "dev_shed_01",
-            "device_id": "GW-ESP32-SHED_01",
-            "device_name": "Setu Industrial Gateway Node",
-            "shed_id": "shed_01",
-            "shed_name": "Shed 01 - Mandya Cluster",
-            "firmware_version": "v2.4.1-prod",
-            "auth_mode": "mTLS + ECC608",
-            "status": "ONLINE",
-            "is_active": True,
-            "last_seen_at": None,
-            "created_at": "2026-01-15T08:00:00Z"
-        },
-        {
-            "id": "dev_shed_02",
-            "device_id": "GW-ESP32-SHED_02",
-            "device_name": "Setu Industrial Gateway Node",
-            "shed_id": "shed_02",
-            "shed_name": "Shed 02 - Ramanagara Hub",
-            "firmware_version": "v2.4.1-prod",
-            "auth_mode": "mTLS + ECC608",
-            "status": "ONLINE",
-            "is_active": True,
-            "last_seen_at": None,
-            "created_at": "2026-01-16T09:30:00Z"
-        },
-        {
-            "id": "dev_shed_03",
-            "device_id": "GW-ESP32-SHED_03",
-            "device_name": "Setu Industrial Gateway Node",
-            "shed_id": "shed_03",
-            "shed_name": "Shed 03 - Kolar Silks",
-            "firmware_version": "v2.4.1-prod",
-            "auth_mode": "mTLS + ECC608",
-            "status": "ONLINE",
-            "is_active": True,
-            "last_seen_at": None,
-            "created_at": "2026-01-20T11:15:00Z"
-        }
-    ]
-    return default_devs
+        cached_list = list(by_id.values())
+        with _devices_cache_lock:
+            _devices_cache = [dict(d) for d in cached_list]
+            _devices_cache_exp = now + 2.0
+
+    normalized = [_normalize_device_record(d) for d in cached_list if d.get("device_id") or d.get("id")]
+    normalized.sort(
+        key=lambda d: (
+            1 if d.get("ws_connected") else 0,
+            1 if d.get("assignment_status") == "ASSIGNED" else 0,
+            str(d.get("updated_at") or d.get("last_seen_at") or d.get("created_at") or ""),
+        ),
+        reverse=True,
+    )
+    return normalized
 
 
-def update_device_heartbeat(device_id: str, sequence_number: Optional[int] = None) -> None:
-    """Updates device last_seen_at and sequence number tracking."""
-    if not is_postgres_available():
-        if firestore_service.is_available:
-            try:
-                firestore_service.update_device_heartbeat(device_id, sequence_number)
-            except Exception as e:
-                logger.debug("Firestore update_device_heartbeat notice: %s", e)
+def update_device_heartbeat(
+    device_id: str,
+    sequence_number: Optional[int] = None,
+    ip_address: Optional[str] = None,
+    ws_connected: Optional[bool] = None,
+    last_online_signal_at: Optional[str] = None,
+) -> None:
+    """Updates device last_seen_at, ONLINE status, and sequence number tracking."""
+    clean_id = (device_id or "").strip()
+    if not clean_id:
         return
-
     now_dt = datetime.now(timezone.utc)
-    with get_db_cursor(commit=True) as cursor:
-        if sequence_number is not None:
-            cursor.execute("""
-            UPDATE devices 
-            SET last_seen_at = %s, last_sequence_number = %s, status = 'ONLINE'
-            WHERE device_id = %s
-            """, (now_dt, sequence_number, device_id))
-        else:
-            cursor.execute("""
-            UPDATE devices 
-            SET last_seen_at = %s, status = 'ONLINE'
-            WHERE device_id = %s
-            """, (now_dt, device_id))
+    now_iso = now_dt.isoformat()
+
+    with _fallback_devices_lock:
+        devices = _load_fallback_devices()
+        if clean_id in devices:
+            dev = dict(devices[clean_id])
+            dev["status"] = "ONLINE"
+            dev["last_seen_at"] = now_iso
+            dev["updated_at"] = now_iso
+            if sequence_number is not None:
+                dev["last_sequence_number"] = sequence_number
+            if ip_address is not None:
+                dev["ip_address"] = ip_address
+            if ws_connected is not None:
+                dev["ws_connected"] = bool(ws_connected)
+            if last_online_signal_at is not None:
+                dev["last_online_signal_at"] = last_online_signal_at
+            devices[clean_id] = dev
+            _write_fallback_devices(devices)
+
+    if firestore_service.is_available:
+        try:
+            firestore_service.update_device_heartbeat(
+                clean_id,
+                sequence_number,
+                ip_address=ip_address,
+                ws_connected=ws_connected,
+                last_online_signal_at=last_online_signal_at,
+            )
+        except Exception as e:
+            logger.debug("Firestore update_device_heartbeat notice: %s", e)
+
+    if is_postgres_available():
+        with get_db_cursor(commit=True) as cursor:
+            if sequence_number is not None:
+                cursor.execute("""
+                UPDATE devices
+                SET last_seen_at = %s, last_sequence_number = %s, status = 'ONLINE'
+                WHERE device_id = %s
+                """, (now_dt, sequence_number, clean_id))
+            else:
+                cursor.execute("""
+                UPDATE devices
+                SET last_seen_at = %s, status = 'ONLINE'
+                WHERE device_id = %s
+                """, (now_dt, clean_id))
+
+    invalidate_device_cache()
+
+
+def mark_device_offline(device_id: str) -> Optional[Dict[str, Any]]:
+    """Marks a device as OFFLINE with ws_connected=False in local store and Firestore."""
+    clean_id = (device_id or "").strip()
+    if not clean_id:
+        return None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated_local: Optional[Dict[str, Any]] = None
+
+    with _fallback_devices_lock:
+        devices = _load_fallback_devices()
+        if clean_id in devices:
+            dev = dict(devices[clean_id])
+            dev["status"] = "OFFLINE"
+            dev["ws_connected"] = False
+            dev["updated_at"] = now_iso
+            devices[clean_id] = dev
+            _write_fallback_devices(devices)
+            updated_local = dev
+
+    if firestore_service.is_available:
+        try:
+            firestore_service.mark_device_offline(clean_id)
+        except Exception as e:
+            logger.debug("Firestore mark_device_offline notice: %s", e)
+
+    if is_postgres_available():
+        try:
+            with get_db_cursor(commit=True) as cursor:
+                cursor.execute("UPDATE devices SET status = 'OFFLINE' WHERE device_id = %s", (clean_id,))
+        except Exception:
+            pass
+
+    invalidate_device_cache()
+    return _normalize_device_record(updated_local, clean_id) if updated_local else get_device_by_id(clean_id)
+
+
+def _clear_device_from_previous_farmers(device_id: str, except_farmer_id: Optional[str] = None) -> None:
+    """Clears assigned_device_id from any farmer previously pointing to device_id."""
+    clean_id = (device_id or "").strip()
+    if not clean_id:
+        return
+    farmer_ids_to_clear = set()
+
+    try:
+        for f in get_all_farmers():
+            fid = str(f.get("id") or "")
+            if fid and fid != except_farmer_id and f.get("assigned_device_id") == clean_id:
+                farmer_ids_to_clear.add(fid)
+    except Exception:
+        pass
+
+    try:
+        for u in _load_fallback_users().values():
+            fid = str(u.get("id") or "")
+            if fid and fid != except_farmer_id and u.get("assigned_device_id") == clean_id:
+                farmer_ids_to_clear.add(fid)
+    except Exception:
+        pass
+
+    for fid in farmer_ids_to_clear:
+        try:
+            update_user_profile(fid, {"assigned_device_id": None})
+        except Exception:
+            pass
+
+
+def assign_device_to_farmer(
+    device_id: str,
+    farmer_id: Optional[str],
+    shed_id: Optional[str] = None,
+    device_name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Exclusively assigns an ESP32 device to a single farmer and their shed.
+    Clears the device from any previously assigned farmer so 1 ESP32 belongs to at most 1 farmer.
+    If farmer_id is None or empty, unassigns cleanly.
+    """
+    clean_device_id = (device_id or "").strip()
+    if not clean_device_id:
+        return None
+    if not farmer_id or not str(farmer_id).strip():
+        return unassign_device(clean_device_id)
+
+    clean_farmer_ref = str(farmer_id).strip()
+    farmer = get_user_by_id(clean_farmer_ref) or get_user_by_username(clean_farmer_ref)
+    if not farmer:
+        return None
+
+    resolved_farmer_id = str(farmer.get("id") or clean_farmer_ref)
+    farmer_name = farmer.get("full_name") or farmer.get("username") or resolved_farmer_id
+    resolved_shed_id = (shed_id or farmer.get("shed_id") or "").strip() or None
+
+    existing = get_device_by_id(clean_device_id) or {}
+    old_farmer_id = existing.get("assigned_farmer_id")
+    if old_farmer_id and old_farmer_id != resolved_farmer_id:
+        try:
+            update_user_profile(old_farmer_id, {"assigned_device_id": None})
+        except Exception:
+            pass
+    _clear_device_from_previous_farmers(clean_device_id, except_farmer_id=resolved_farmer_id)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    record = dict(existing)
+    record.update({
+        "id": clean_device_id,
+        "device_id": clean_device_id,
+        "device_name": device_name or existing.get("device_name") or f"ESP32 Node {clean_device_id}",
+        "assigned_farmer_id": resolved_farmer_id,
+        "assigned_farmer_name": farmer_name,
+        "shed_id": resolved_shed_id,
+        "assignment_status": "ASSIGNED",
+        "created_at": existing.get("created_at") or now_iso,
+        "updated_at": now_iso,
+    })
+    record.setdefault("status", "ONLINE" if _get_live_hub_connection(clean_device_id) else "OFFLINE")
+
+    _save_fallback_device(record)
+
+    if firestore_service.is_available:
+        try:
+            firestore_service.assign_device(
+                device_id=clean_device_id,
+                farmer_id=resolved_farmer_id,
+                farmer_name=farmer_name,
+                shed_id=resolved_shed_id,
+                device_name=record["device_name"],
+            )
+        except Exception as fe:
+            logger.debug("Firestore assign_device_to_farmer notice: %s", fe)
+
+    if is_postgres_available() and resolved_shed_id:
+        try:
+            with get_db_cursor(commit=True) as cursor:
+                cursor.execute("UPDATE devices SET shed_id = %s WHERE device_id = %s", (resolved_shed_id, clean_device_id))
+        except Exception:
+            pass
+
+    try:
+        update_user_profile(resolved_farmer_id, {"assigned_device_id": clean_device_id})
+    except Exception as ue:
+        logger.debug("Sync farmer assigned_device_id notice: %s", ue)
+
+    invalidate_device_cache()
+    invalidate_user_cache()
+    return _normalize_device_record(record, clean_device_id)
+
+
+def unassign_device(device_id: str) -> Optional[Dict[str, Any]]:
+    """Unassigns an ESP32 device from its farmer and shed across local store and Firestore."""
+    clean_device_id = (device_id or "").strip()
+    if not clean_device_id:
+        return None
+    existing = get_device_by_id(clean_device_id)
+    if not existing:
+        return None
+
+    old_farmer_id = existing.get("assigned_farmer_id")
+    if old_farmer_id:
+        try:
+            update_user_profile(old_farmer_id, {"assigned_device_id": None})
+        except Exception:
+            pass
+    _clear_device_from_previous_farmers(clean_device_id, except_farmer_id=None)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    record = dict(existing)
+    record.update({
+        "id": clean_device_id,
+        "device_id": clean_device_id,
+        "assigned_farmer_id": None,
+        "assigned_farmer_name": None,
+        "shed_id": None,
+        "assignment_status": "UNASSIGNED",
+        "updated_at": now_iso,
+    })
+
+    _save_fallback_device(record)
+
+    if firestore_service.is_available:
+        try:
+            firestore_service.assign_device(device_id=clean_device_id, farmer_id=None)
+        except Exception as fe:
+            logger.debug("Firestore unassign_device notice: %s", fe)
+
+    invalidate_device_cache()
+    invalidate_user_cache()
+    return _normalize_device_record(record, clean_device_id)
+
+
+def get_devices_by_farmer(farmer_id: str) -> List[Dict[str, Any]]:
+    """Returns all devices exclusively assigned to the given farmer_id."""
+    clean_fid = (farmer_id or "").strip()
+    if not clean_fid:
+        return []
+    return [
+        d for d in get_all_devices()
+        if d.get("assignment_status") == "ASSIGNED" and d.get("assigned_farmer_id") == clean_fid
+    ]
+
+
+def get_devices_by_shed(shed_id: str, farmer_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """
+    Returns assigned devices belonging to shed_id (and strictly matching farmer_id when provided).
+    Never returns UNASSIGNED devices.
+    """
+    clean_shed = (shed_id or "").strip().lower()
+    if not clean_shed:
+        return []
+    clean_fid = (farmer_id or "").strip() or None
+    results: List[Dict[str, Any]] = []
+    for d in get_all_devices():
+        if d.get("assignment_status") != "ASSIGNED":
+            continue
+        dev_farmer_id = d.get("assigned_farmer_id")
+        if not dev_farmer_id:
+            continue
+        if (d.get("shed_id") or "").strip().lower() != clean_shed:
+            continue
+        if clean_fid and dev_farmer_id != clean_fid:
+            continue
+        results.append(d)
+    return results
 
 
 # --- Safe Command Lifecycle Operations ---

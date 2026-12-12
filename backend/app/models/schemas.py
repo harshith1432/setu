@@ -271,6 +271,9 @@ class ShedOverview(BaseModel):
     air_quality_target: float = 80.0
     light_lux_target: float = 25.0
     photoperiod_mode: str = "DAY"  # "DAY", "NIGHT", "SPINNING"
+    assigned_device_id: Optional[str] = None
+    device_online: bool = False
+    assignment_status: str = "UNASSIGNED"
     last_updated: datetime
 
 

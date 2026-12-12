@@ -14,17 +14,31 @@ from app.services.telemetry_service import telemetry_service
 from app.services.db_service import (
     get_user_by_username,
     get_user_by_id,
+    get_device_by_id,
     create_device_command,
     acknowledge_device_command,
     get_pending_device_commands,
     get_device_command_by_id,
     get_farmer_by_shed_id,
 )
+from app.services.iot_push_hub import iot_push_hub
 from app.services.whatsapp_alerts import alert_service
 from app.core.security import get_current_user_payload
 from app.core.config import settings
 
 router = APIRouter(prefix="/control", tags=["Control & Automation"])
+
+def _resolve_caller_farmer_id(user_payload: dict) -> Optional[str]:
+    role = str(user_payload.get("role") or "farmer").lower()
+    if role != "farmer":
+        return None
+    username = user_payload.get("sub") or user_payload.get("user_id")
+    if username:
+        user = get_user_by_username(username) or get_user_by_id(user_payload.get("user_id") or username)
+        if user and user.get("id"):
+            return str(user["id"])
+    return str(user_payload.get("user_id")) if user_payload.get("user_id") else None
+
 
 def verify_shed_control_access(
     shed_id: str,
@@ -38,9 +52,9 @@ def verify_shed_control_access(
     if role in ["admin", "superadmin", "company_admin", "operations_manager", "technician"]:
         return user_payload
 
-    username = user_payload.get("sub")
+    username = user_payload.get("sub") or user_payload.get("user_id")
     if username:
-        user = get_user_by_username(username) or get_user_by_id(username)
+        user = get_user_by_username(username) or get_user_by_id(user_payload.get("user_id") or username)
         if user:
             user_shed = user.get("shed_id") or "shed_01"
             if (
@@ -84,11 +98,32 @@ def submit_device_command(
     """
     Creates an explicit, auditable command in the safe lifecycle:
     REQUESTED -> AUTHORIZED -> QUEUED -> SENT -> ACKNOWLEDGED -> APPLIED
-    Enforces expiration, idempotency, and audit trail.
+    Enforces expiration, idempotency, strict Farmer-ESP32 ownership, and WebSocket push.
     """
     caller = user_payload.get("sub") or "operator"
-    # Derive shed from device or caller
-    shed_id = f"shed_{cmd.device_id.split('_')[-1]}" if "_" in cmd.device_id else "shed_01"
+    role = str(user_payload.get("role") or "farmer").lower()
+    caller_farmer_id = _resolve_caller_farmer_id(user_payload)
+    dev = get_device_by_id(cmd.device_id)
+
+    if dev is not None:
+        if role == "farmer":
+            if (
+                not caller_farmer_id
+                or dev.get("assignment_status") != "ASSIGNED"
+                or dev.get("assigned_farmer_id") != caller_farmer_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Forbidden: Device '{cmd.device_id}' is not assigned to your farmer account.",
+                )
+        shed_id = dev.get("shed_id") or (
+            (get_user_by_id(caller_farmer_id).get("shed_id") if caller_farmer_id and get_user_by_id(caller_farmer_id) else None)
+            or "shed_01"
+        )
+    else:
+        # Derive shed from device identifier if not yet registered
+        shed_id = f"shed_{cmd.device_id.split('_')[-1]}" if "_" in cmd.device_id else "shed_01"
+
     # SEC-06 & BOLA Protection: Verify caller has access to control this shed
     verify_shed_control_access(shed_id, user_payload)
     command_record = create_device_command(
@@ -100,6 +135,71 @@ def submit_device_command(
         expires_in_seconds=cmd.expires_in_seconds,
         correlation_id=cmd.correlation_id,
     )
+
+    if dev is not None and dev.get("assignment_status") == "ASSIGNED" and dev.get("assigned_farmer_id"):
+        current_state = telemetry_service.get_device_actuator_state(shed_id)
+        payload_map = dict(cmd.command_payload or {})
+        merged_act = dict(current_state)
+        prefer_heater = False
+        if isinstance(payload_map.get("actuators"), dict):
+            merged_act.update(payload_map["actuators"])
+        elif payload_map.get("actuator"):
+            act_name = str(payload_map["actuator"])
+            act_val = payload_map.get("state")
+            if act_name == "cooler":
+                merged_act["cooler"] = bool(act_val)
+                merged_act["motor"] = bool(act_val)
+                if act_val:
+                    merged_act["heater"] = False
+            elif act_name == "heater":
+                merged_act["heater"] = bool(act_val)
+                if act_val:
+                    merged_act["cooler"] = False
+                    merged_act["motor"] = False
+                    prefer_heater = True
+            elif act_name == "fan":
+                merged_act["fan"] = bool(act_val)
+            elif act_name == "light":
+                merged_act["light"] = bool(act_val)
+                if not act_val:
+                    merged_act["light_brightness"] = 0
+            elif act_name == "light_brightness":
+                val = max(0, min(100, int(payload_map.get("value") or 0)))
+                merged_act["light_brightness"] = val
+                merged_act["light"] = val > 0
+        else:
+            for k in ("cooler", "motor", "cooler_motor", "fan", "heater", "light", "light_brightness"):
+                if k in payload_map:
+                    merged_act[k] = payload_map[k]
+            if payload_map.get("heater") is True and payload_map.get("cooler") is not True:
+                prefer_heater = True
+
+        norm_act = iot_push_hub.normalize_actuators(merged_act, prefer_heater=prefer_heater)
+        next_state = {
+            **current_state,
+            "actuators": norm_act,
+            "is_auto_mode": bool(payload_map.get("is_auto_mode", current_state.get("is_auto_mode", False))),
+        }
+        ws_payload = iot_push_hub.build_set_state_payload(
+            device_id=cmd.device_id,
+            farmer_id=dev.get("assigned_farmer_id"),
+            shed_id=shed_id,
+            state=next_state,
+            cmd_id=command_record.get("command_id"),
+            source="control_commands_api",
+        )
+        ws_payload["command_type"] = cmd.command_type
+        ws_payload["command_payload"] = dict(cmd.command_payload or {})
+        iot_push_hub.push_to_device_sync(
+            cmd.device_id,
+            ws_payload,
+            target_farmer_id=dev.get("assigned_farmer_id"),
+            target_shed_id=shed_id,
+            cmd_id=command_record.get("command_id"),
+            enforce_ownership=True,
+            deduplicate=True,
+        )
+
     return {
         "status": "QUEUED",
         "command": command_record
@@ -164,6 +264,7 @@ def update_setpoints(
     Enforces object-level authorization (SEC-06) and safe command creation.
     """
     caller_identifier = user_payload.get("sub") or user_payload.get("user_id")
+    caller_farmer_id = _resolve_caller_farmer_id(user_payload)
     return telemetry_service.update_setpoints(
         shed_id=shed_id,
         is_auto=payload.is_auto_mode,
@@ -173,7 +274,8 @@ def update_setpoints(
         air_quality_target=payload.air_quality_target,
         light_lux_target=payload.light_lux_target,
         light_brightness=payload.light_brightness,
-        caller_user=caller_identifier
+        caller_user=caller_identifier,
+        farmer_id=caller_farmer_id,
     )
 
 @router.post("/{shed_id}/override", response_model=ShedOverview)
@@ -195,12 +297,14 @@ def manual_actuator_override(
         )
 
     caller_identifier = user_payload.get("sub") or user_payload.get("user_id")
+    caller_farmer_id = _resolve_caller_farmer_id(user_payload)
     result = telemetry_service.manual_override_actuator(
         shed_id=shed_id,
         actuator=payload.actuator,
         state=payload.state,
         value=payload.value,
-        caller_user=caller_identifier
+        caller_user=caller_identifier,
+        farmer_id=caller_farmer_id,
     )
     return result
 
