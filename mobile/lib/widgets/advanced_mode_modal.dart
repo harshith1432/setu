@@ -3,8 +3,94 @@ import 'package:provider/provider.dart';
 import '../providers/setu_provider.dart';
 import '../l10n/app_localizations.dart';
 
-class AdvancedModeModal extends StatelessWidget {
+class AdvancedModeModal extends StatefulWidget {
   const AdvancedModeModal({super.key});
+
+  @override
+  State<AdvancedModeModal> createState() => _AdvancedModeModalState();
+}
+
+class _AdvancedModeModalState extends State<AdvancedModeModal> {
+  String? _dispatchStatus;
+  bool _dispatchHasInterlock = false;
+
+  void _handleActuatorTap(
+    BuildContext context,
+    SetuProvider provider,
+    String actuator,
+    String displayName,
+  ) {
+    final wasAuto = provider.isAutoMode;
+    final wasCoolerOn = provider.shedData.actuators.cooler;
+    final wasHeaterOn = provider.shedData.actuators.heater;
+
+    provider.toggleActuator(actuator);
+
+    final updated = provider.shedData.actuators;
+    final bool isOn = actuator == 'cooler'
+        ? updated.cooler
+        : actuator == 'heater'
+            ? updated.heater
+            : actuator == 'light'
+                ? updated.light
+                : updated.fan;
+
+    String? interlockNote;
+    if (actuator == 'cooler' && isOn && wasHeaterOn) {
+      interlockNote = 'Safety interlock: Heater switched OFF.';
+    } else if (actuator == 'heater' && isOn && wasCoolerOn) {
+      interlockNote = 'Safety interlock: Cooler + Motor switched OFF.';
+    }
+
+    final stateLabel = actuator == 'light'
+        ? (isOn ? 'ON (${updated.lightBrightness}% PWM)' : 'OFF')
+        : (isOn ? 'ON' : 'OFF');
+    final modeNote = wasAuto ? ' · Switched to Manual Control' : '';
+    final message = interlockNote != null
+        ? '$displayName $stateLabel ($interlockNote)$modeNote'
+        : 'Command sent: $displayName $stateLabel$modeNote';
+
+    setState(() {
+      _dispatchStatus = message;
+      _dispatchHasInterlock = interlockNote != null;
+    });
+
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger != null) {
+      messenger.clearSnackBars();
+      messenger.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          backgroundColor:
+              interlockNote != null ? const Color(0xFFE65100) : const Color(0xFF2E7D32),
+          content: Text(message),
+        ),
+      );
+    }
+  }
+
+  void _handleControlModeChange(BuildContext context, SetuProvider provider, bool autoRules) {
+    provider.setAutoMode(autoRules);
+    final message = autoRules
+        ? 'Control Mode: Auto Rules active (ESP32 follows climate setpoints).'
+        : 'Control Mode: Manual Control active.';
+    setState(() {
+      _dispatchStatus = message;
+      _dispatchHasInterlock = false;
+    });
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger != null) {
+      messenger.clearSnackBars();
+      messenger.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          backgroundColor:
+              autoRules ? const Color(0xFF2E7D32) : const Color(0xFFE65100),
+          content: Text(message),
+        ),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -371,44 +457,172 @@ class AdvancedModeModal extends StatelessWidget {
           ),
           const SizedBox(height: 16),
 
-          // Manual Relays Overrides with Safety Interlock
-          Opacity(
-            opacity: isAuto ? 0.5 : 1.0,
-            child: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF5F7F2),
-                borderRadius: BorderRadius.circular(14),
+          // Control Mode Toggle (Auto Rules vs Manual Control) + 4 Relay Overrides
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF5F7F2),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: isAuto ? const Color(0xFFC8E6C9) : const Color(0xFFFFCC80),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    l10n.translate('manualRelays'),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
-                  ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Control Mode',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: isAuto ? const Color(0xFFE8F5E9) : const Color(0xFFFFF3E0),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        isAuto ? 'Auto Rules' : 'Manual Control',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                          color: isAuto ? const Color(0xFF1B5E20) : const Color(0xFFE65100),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => _handleControlModeChange(context, provider, true),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Text(
+                            'Auto Rules',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isAuto ? FontWeight.w800 : FontWeight.w600,
+                              color: isAuto ? const Color(0xFF2E7D32) : const Color(0xFF5A695C),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Switch(
+                      value: !isAuto,
+                      activeThumbColor: const Color(0xFFE65100),
+                      inactiveThumbColor: const Color(0xFF2E7D32),
+                      onChanged: (manual) =>
+                          _handleControlModeChange(context, provider, !manual),
+                    ),
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => _handleControlModeChange(context, provider, false),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Text(
+                            'Manual Control',
+                            textAlign: TextAlign.end,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: !isAuto ? FontWeight.w800 : FontWeight.w600,
+                              color: !isAuto ? const Color(0xFFE65100) : const Color(0xFF5A695C),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const Divider(height: 14),
+                Text(
+                  l10n.translate('manualRelays'),
+                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildRelayBtn(
+                        '❄️ Cooler (+Motor)',
+                        actuators.cooler,
+                        () => _handleActuatorTap(context, provider, 'cooler', 'Cooler + Motor'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _buildRelayBtn(
+                        '🌀 Fan',
+                        actuators.fan,
+                        () => _handleActuatorTap(context, provider, 'fan', 'Fan'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildRelayBtn(
+                        '🔥 Heater',
+                        actuators.heater,
+                        () => _handleActuatorTap(context, provider, 'heater', 'Heater'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _buildRelayBtn(
+                        '💡 Bulb (${actuators.lightBrightness}%)',
+                        actuators.light,
+                        () => _handleActuatorTap(context, provider, 'light', 'Bulb'),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_dispatchStatus != null) ...[
                   const SizedBox(height: 8),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        _buildRelayBtn('❄️ Cooler', actuators.cooler, () => provider.toggleActuator('cooler')),
-                        const SizedBox(width: 6),
-                        _buildRelayBtn('🌀 Fan', actuators.fan, () => provider.toggleActuator('fan')),
-                        const SizedBox(width: 6),
-                        _buildRelayBtn('🔥 Heater', actuators.heater, () => provider.toggleActuator('heater')),
-                        const SizedBox(width: 6),
-                        _buildRelayBtn('💡 Bulb (${actuators.lightBrightness}%)', actuators.light, () => provider.toggleActuator('light')),
-                      ],
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: _dispatchHasInterlock
+                          ? const Color(0xFFFFF3E0)
+                          : const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _dispatchHasInterlock
+                            ? const Color(0xFFFFB74D)
+                            : const Color(0xFFA5D6A7),
+                      ),
+                    ),
+                    child: Text(
+                      _dispatchStatus!,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: _dispatchHasInterlock
+                            ? const Color(0xFFE65100)
+                            : const Color(0xFF1B5E20),
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '⚠️ Safety interlock: Heater and Cooler can never run at the same time.',
-                    style: TextStyle(fontSize: 9, color: Color(0xFFC62828)),
-                  ),
                 ],
-              ),
+                const SizedBox(height: 6),
+                const Text(
+                  '⚠️ Safety interlock: Heater and Cooler (+Motor) can never run at the same time.',
+                  style: TextStyle(fontSize: 9.5, color: Color(0xFFC62828)),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 16),
@@ -519,8 +733,7 @@ class AdvancedModeModal extends StatelessWidget {
       onTap: onTap,
       borderRadius: BorderRadius.circular(10),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
         decoration: BoxDecoration(
           color: isOn ? const Color(0xFFE8F5E9) : Colors.white,
           borderRadius: BorderRadius.circular(10),
@@ -531,7 +744,12 @@ class AdvancedModeModal extends StatelessWidget {
         ),
         child: Column(
           children: [
-            Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+            ),
             Text(
               isOn ? 'ON' : 'OFF',
               style: TextStyle(

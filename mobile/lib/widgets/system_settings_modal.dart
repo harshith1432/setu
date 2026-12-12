@@ -12,12 +12,111 @@ class SystemSettingsModal extends StatefulWidget {
 class _SystemSettingsModalState extends State<SystemSettingsModal> {
   bool _notificationsEnabled = true;
   final TextEditingController _manualLocationController = TextEditingController();
+  final TextEditingController _backendHostController = TextEditingController();
   bool _isLocating = false;
 
   @override
   void dispose() {
     _manualLocationController.dispose();
+    _backendHostController.dispose();
     super.dispose();
+  }
+
+  void _showBackendHostDialog(BuildContext context, SetuProvider provider) {
+    _backendHostController.text = provider.backendHost;
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Row(
+            children: [
+              Icon(Icons.dns_rounded, color: Color(0xFF2E7D32)),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'IoT Backend / Local PC URL',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Enter your local PC backend URL (e.g. http://192.168.1.25:8000) or the Render cloud URL:',
+                style: TextStyle(fontSize: 12, color: Color(0xFF5A695C)),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _backendHostController,
+                autofocus: true,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  hintText: 'http://192.168.1.25:8000',
+                  prefixIcon: const Icon(Icons.link_rounded, color: Color(0xFF2E7D32), size: 20),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: Color(0xFF2E7D32), width: 2),
+                  ),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ActionChip(
+                    label: const Text('Render Cloud', style: TextStyle(fontSize: 11)),
+                    onPressed: () {
+                      _backendHostController.text = 'https://setu-8vh9.onrender.com';
+                    },
+                  ),
+                  ActionChip(
+                    label: const Text('Emulator (10.0.2.2)', style: TextStyle(fontSize: 11)),
+                    onPressed: () {
+                      _backendHostController.text = 'http://10.0.2.2:8000';
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel', style: TextStyle(color: Color(0xFF78909C))),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF2E7D32),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: () async {
+                final url = _backendHostController.text.trim();
+                if (url.isEmpty) return;
+                final messenger = ScaffoldMessenger.maybeOf(context);
+                Navigator.pop(ctx);
+                await provider.setBackendHost(url);
+                provider.fetchLiveShedData(silent: true);
+                messenger?.showSnackBar(
+                  SnackBar(
+                    content: Text('Backend URL updated to ${provider.backendHost}'),
+                    backgroundColor: const Color(0xFF2E7D32),
+                  ),
+                );
+              },
+              child: const Text('Save URL'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   void _showManualLocationDialog(BuildContext context, SetuProvider provider) {
@@ -132,10 +231,11 @@ class _SystemSettingsModalState extends State<SystemSettingsModal> {
         color: Colors.white,
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
           Center(
             child: Container(
               width: 36,
@@ -334,6 +434,67 @@ class _SystemSettingsModalState extends State<SystemSettingsModal> {
           ),
           const SizedBox(height: 12),
 
+          // IoT Backend / Local PC URL Configuration
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF5F7F2),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => _showBackendHostDialog(context, provider),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        const Icon(Icons.dns_rounded, color: Color(0xFF2E7D32), size: 20),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'IoT Backend / Local PC URL',
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                              ),
+                              Text(
+                                provider.backendHost,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10.5, color: Color(0xFF5A695C)),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFFC8E6C9)),
+                    ),
+                    child: const Text(
+                      'Edit',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF2E7D32),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
           // Logout Button
           SizedBox(
             width: double.infinity,
@@ -358,6 +519,7 @@ class _SystemSettingsModalState extends State<SystemSettingsModal> {
           const SizedBox(height: 16),
         ],
       ),
+    ),
     );
   }
 

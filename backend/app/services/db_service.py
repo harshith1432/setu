@@ -442,88 +442,6 @@ def invalidate_user_cache():
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     return get_user_by_username_or_phone(username)
 
-_shed_settings_cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
-
-def get_shed_settings(shed_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieves custom farmer setpoints & advanced mode configuration for a shed."""
-    clean_id = shed_id.strip().lower()
-    now = time.time()
-    with _user_cache_lock:
-        if clean_id in _shed_settings_cache:
-            exp, val = _shed_settings_cache[clean_id]
-            if now < exp:
-                return dict(val) if val else None
-
-    with get_db_cursor(dict_cursor=True) as cursor:
-        cursor.execute("SELECT * FROM shed_settings WHERE LOWER(shed_id) = %s", (clean_id,))
-        row = cursor.fetchone()
-        res = dict(row) if row else None
-        if res and isinstance(res.get("updated_at"), datetime):
-            res["updated_at"] = res["updated_at"].isoformat()
-
-        with _user_cache_lock:
-            _shed_settings_cache[clean_id] = (now + USER_CACHE_TTL, res)
-        return dict(res) if res else None
-
-def save_shed_settings(
-    shed_id: str,
-    is_advanced_mode: bool,
-    is_auto_mode: bool = True,
-    custom_temp_target: Optional[float] = None,
-    custom_hum_target: Optional[float] = None,
-    custom_air_quality_target: Optional[float] = 80.0,
-    custom_light_lux_target: Optional[float] = 25.0,
-    custom_light_brightness: Optional[int] = 0,
-    updated_by: Optional[str] = "farmer"
-) -> Dict[str, Any]:
-    """Persists farmer custom setpoints to PostgreSQL and invalidates cache."""
-    clean_id = shed_id.strip().lower()
-    now_dt = datetime.now(timezone.utc)
-
-    with get_db_cursor(commit=True, dict_cursor=True) as cursor:
-        cursor.execute("""
-        INSERT INTO shed_settings (
-            shed_id, is_advanced_mode, is_auto_mode, custom_temp_target, custom_hum_target,
-            custom_air_quality_target, custom_light_lux_target, custom_light_brightness,
-            updated_at, updated_by
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (shed_id) DO UPDATE SET
-            is_advanced_mode = EXCLUDED.is_advanced_mode,
-            is_auto_mode = EXCLUDED.is_auto_mode,
-            custom_temp_target = EXCLUDED.custom_temp_target,
-            custom_hum_target = EXCLUDED.custom_hum_target,
-            custom_air_quality_target = EXCLUDED.custom_air_quality_target,
-            custom_light_lux_target = EXCLUDED.custom_light_lux_target,
-            custom_light_brightness = EXCLUDED.custom_light_brightness,
-            updated_at = EXCLUDED.updated_at,
-            updated_by = EXCLUDED.updated_by
-        RETURNING *;
-        """, (
-            clean_id, is_advanced_mode, is_auto_mode, custom_temp_target, custom_hum_target,
-            custom_air_quality_target, custom_light_lux_target, custom_light_brightness,
-            now_dt, updated_by
-        ))
-        row = cursor.fetchone()
-        res = dict(row) if row else {
-            "shed_id": clean_id,
-            "is_advanced_mode": is_advanced_mode,
-            "is_auto_mode": is_auto_mode,
-            "custom_temp_target": custom_temp_target,
-            "custom_hum_target": custom_hum_target,
-            "custom_air_quality_target": custom_air_quality_target,
-            "custom_light_lux_target": custom_light_lux_target,
-            "custom_light_brightness": custom_light_brightness,
-            "updated_at": now_dt.isoformat(),
-            "updated_by": updated_by
-        }
-        if isinstance(res.get("updated_at"), datetime):
-            res["updated_at"] = res["updated_at"].isoformat()
-
-        with _user_cache_lock:
-            _shed_settings_cache[clean_id] = (time.time() + USER_CACHE_TTL, res)
-        return res
-
 def get_user_by_username_or_phone(identifier: str) -> Optional[Dict[str, Any]]:
     clean_id = (identifier or "").strip()
     if not clean_id:
@@ -806,6 +724,8 @@ def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 _shed_settings_cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
+_shed_settings_store: Dict[str, Dict[str, Any]] = {}
+_shed_settings_lock = threading.RLock()
 
 def get_shed_settings(shed_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves custom farmer setpoints & advanced mode configuration for a shed."""
@@ -816,6 +736,30 @@ def get_shed_settings(shed_id: str) -> Optional[Dict[str, Any]]:
             exp, val = _shed_settings_cache[clean_id]
             if now < exp:
                 return dict(val) if val else None
+
+    if not is_postgres_available():
+        with _shed_settings_lock:
+            if clean_id in _shed_settings_store:
+                res = dict(_shed_settings_store[clean_id])
+                with _user_cache_lock:
+                    _shed_settings_cache[clean_id] = (now + USER_CACHE_TTL, dict(res))
+                return res
+
+        res = None
+        if firestore_service.is_available:
+            try:
+                res = firestore_service.get_shed_settings(shed_id.strip())
+                if res is None and shed_id.strip() != clean_id:
+                    res = firestore_service.get_shed_settings(clean_id)
+            except Exception as e:
+                logger.debug("Firestore get_shed_settings notice: %s", e)
+
+        if res is not None:
+            with _shed_settings_lock:
+                _shed_settings_store[clean_id] = dict(res)
+        with _user_cache_lock:
+            _shed_settings_cache[clean_id] = (now + USER_CACHE_TTL, dict(res) if res else None)
+        return dict(res) if res else None
 
     with get_db_cursor(dict_cursor=True) as cursor:
         cursor.execute("SELECT * FROM shed_settings WHERE LOWER(shed_id) = %s", (clean_id,))
@@ -839,9 +783,33 @@ def save_shed_settings(
     custom_light_brightness: Optional[int] = 0,
     updated_by: Optional[str] = "farmer"
 ) -> Dict[str, Any]:
-    """Persists farmer custom setpoints to PostgreSQL and invalidates cache."""
+    """Persists farmer custom setpoints in-memory + Firestore (or PostgreSQL) and updates cache."""
     clean_id = shed_id.strip().lower()
     now_dt = datetime.now(timezone.utc)
+
+    if not is_postgres_available():
+        res = {
+            "shed_id": clean_id,
+            "is_advanced_mode": bool(is_advanced_mode),
+            "is_auto_mode": bool(is_auto_mode),
+            "custom_temp_target": custom_temp_target,
+            "custom_hum_target": custom_hum_target,
+            "custom_air_quality_target": custom_air_quality_target,
+            "custom_light_lux_target": custom_light_lux_target,
+            "custom_light_brightness": custom_light_brightness,
+            "updated_at": now_dt.isoformat(),
+            "updated_by": updated_by,
+        }
+        with _shed_settings_lock:
+            _shed_settings_store[clean_id] = dict(res)
+        with _user_cache_lock:
+            _shed_settings_cache[clean_id] = (time.time() + USER_CACHE_TTL, dict(res))
+        if firestore_service.is_available:
+            try:
+                firestore_service.update_shed_settings(shed_id.strip(), dict(res))
+            except Exception as e:
+                logger.debug("Firestore update_shed_settings notice: %s", e)
+        return dict(res)
 
     with get_db_cursor(commit=True, dict_cursor=True) as cursor:
         cursor.execute("""
@@ -2227,6 +2195,14 @@ def get_all_devices() -> List[Dict[str, Any]]:
 
 def update_device_heartbeat(device_id: str, sequence_number: Optional[int] = None) -> None:
     """Updates device last_seen_at and sequence number tracking."""
+    if not is_postgres_available():
+        if firestore_service.is_available:
+            try:
+                firestore_service.update_device_heartbeat(device_id, sequence_number)
+            except Exception as e:
+                logger.debug("Firestore update_device_heartbeat notice: %s", e)
+        return
+
     now_dt = datetime.now(timezone.utc)
     with get_db_cursor(commit=True) as cursor:
         if sequence_number is not None:
@@ -2245,6 +2221,22 @@ def update_device_heartbeat(device_id: str, sequence_number: Optional[int] = Non
 
 # --- Safe Command Lifecycle Operations ---
 
+_device_commands_store: Dict[str, Dict[str, Any]] = {}
+_device_commands_lock = threading.RLock()
+
+
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
 def create_device_command(
     device_id: str,
     shed_id: str,
@@ -2256,14 +2248,56 @@ def create_device_command(
     **kwargs
 ) -> Dict[str, Any]:
     """
-    Creates a new command in REQUESTED state following the safe lifecycle:
+    Creates a new command in QUEUED state following the safe lifecycle:
     REQUESTED -> AUTHORIZED -> QUEUED -> SENT -> ACKNOWLEDGED -> APPLIED
     """
     import uuid
-    import json
     command_id = f"cmd_{uuid.uuid4().hex[:12]}"
     now_dt = datetime.now(timezone.utc)
     expires_at = now_dt + timedelta(seconds=expires_in_seconds)
+
+    if not is_postgres_available():
+        payload_copy = dict(command_payload) if isinstance(command_payload, dict) else {"value": command_payload}
+        record: Dict[str, Any] = {
+            "command_id": command_id,
+            "device_id": device_id,
+            "shed_id": shed_id,
+            "requested_by": requested_by,
+            "command_type": command_type,
+            "command_payload": payload_copy,
+            "status": "QUEUED",
+            "created_at": now_dt.isoformat(),
+            "expires_at": expires_at.isoformat(),
+            "correlation_id": correlation_id,
+            "acknowledged_at": None,
+            "applied_at": None,
+            "error_message": None,
+        }
+        with _device_commands_lock:
+            _device_commands_store[command_id] = dict(record)
+
+        if firestore_service.is_available:
+            try:
+                firestore_service.create_device_command(
+                    shed_id=shed_id,
+                    actuator=payload_copy.get("actuator"),
+                    state=payload_copy.get("state"),
+                    source=requested_by or "backend",
+                    correlation_id=correlation_id,
+                    command_id=command_id,
+                    device_id=device_id,
+                    requested_by=requested_by,
+                    command_type=command_type,
+                    command_payload=payload_copy,
+                    status="QUEUED",
+                    created_at=record["created_at"],
+                    expires_at=record["expires_at"],
+                )
+            except Exception as e:
+                logger.debug("Firestore create_device_command notice: %s", e)
+
+        log_audit(requested_by, "COMMAND_CREATED", f"Created command {command_id} ({command_type}) for device {device_id}")
+        return dict(record)
 
     with get_db_cursor(commit=True, dict_cursor=True) as cursor:
         cursor.execute("""
@@ -2300,6 +2334,53 @@ def acknowledge_device_command(
     Enforces device authorization: only the designated device can acknowledge its own commands.
     """
     now_dt = datetime.now(timezone.utc)
+    if not is_postgres_available():
+        with _device_commands_lock:
+            cmd = dict(_device_commands_store[command_id]) if command_id in _device_commands_store else None
+        if cmd is None and firestore_service.is_available:
+            try:
+                cmd = firestore_service.get_device_command(command_id)
+            except Exception as e:
+                logger.debug("Firestore get_device_command notice: %s", e)
+        if not cmd:
+            return None
+        if cmd.get("device_id") != device_id:
+            logger.warning("Device mismatch acknowledging command %s: %s vs %s", command_id, device_id, cmd.get("device_id"))
+            return None
+
+        exp_dt = _parse_iso_dt(cmd.get("expires_at"))
+        resolved_status = status
+        if exp_dt is not None and exp_dt < now_dt and resolved_status not in ["REJECTED", "FAILED"]:
+            resolved_status = "EXPIRED"
+
+        now_iso = now_dt.isoformat()
+        cmd["status"] = resolved_status
+        cmd["acknowledged_at"] = now_iso
+        if resolved_status == "APPLIED":
+            cmd["applied_at"] = now_iso
+        if error_message is not None:
+            cmd["error_message"] = error_message
+        if applied_state is not None:
+            cmd["applied_state"] = applied_state
+
+        with _device_commands_lock:
+            _device_commands_store[command_id] = dict(cmd)
+
+        if firestore_service.is_available:
+            try:
+                firestore_service.acknowledge_device_command(
+                    command_id=command_id,
+                    device_id=device_id,
+                    status=resolved_status,
+                    error_message=error_message,
+                    applied_state=applied_state,
+                )
+            except Exception as e:
+                logger.debug("Firestore acknowledge_device_command notice: %s", e)
+
+        log_audit(device_id, "COMMAND_ACK", f"Command {command_id} transitioned to {resolved_status}")
+        return dict(cmd)
+
     with get_db_cursor(commit=True, dict_cursor=True) as cursor:
         # Check if command exists and has not expired
         cursor.execute("SELECT * FROM device_commands WHERE command_id = %s", (command_id,))
@@ -2326,9 +2407,46 @@ def acknowledge_device_command(
         return dict(row) if row else None
 
 
-def get_pending_device_commands(device_id: str) -> List[Dict[str, Any]]:
+def get_pending_device_commands(device_id: str, shed_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Fetches valid, non-expired pending commands queued for a hardware node."""
     now_dt = datetime.now(timezone.utc)
+    if not is_postgres_available():
+        by_id: Dict[str, Dict[str, Any]] = {}
+        with _device_commands_lock:
+            snapshot = list(_device_commands_store.values())
+
+        for cmd in snapshot:
+            if cmd.get("device_id") != device_id:
+                continue
+            if shed_id and cmd.get("shed_id") != shed_id:
+                continue
+            if cmd.get("status") not in ("QUEUED", "SENT"):
+                continue
+            exp_dt = _parse_iso_dt(cmd.get("expires_at"))
+            if exp_dt is not None and exp_dt <= now_dt:
+                continue
+            by_id[cmd["command_id"]] = dict(cmd)
+
+        if firestore_service.is_available:
+            try:
+                fs_cmds = firestore_service.get_pending_device_commands(device_id, shed_id=shed_id)
+                for cmd in fs_cmds:
+                    cid = cmd.get("command_id")
+                    if not cid:
+                        continue
+                    with _device_commands_lock:
+                        local_existing = _device_commands_store.get(cid)
+                    if local_existing and local_existing.get("status") not in ("QUEUED", "SENT"):
+                        continue
+                    if cid not in by_id:
+                        by_id[cid] = dict(cmd)
+            except Exception as e:
+                logger.debug("Firestore get_pending_device_commands notice: %s", e)
+
+        results = list(by_id.values())
+        results.sort(key=lambda c: str(c.get("created_at") or ""))
+        return results
+
     with get_db_cursor(dict_cursor=True) as cursor:
         cursor.execute("""
         SELECT * FROM device_commands
@@ -2343,6 +2461,21 @@ def get_pending_device_commands(device_id: str) -> List[Dict[str, Any]]:
 
 def get_device_command_by_id(command_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves full command lifecycle state by command_id."""
+    if not is_postgres_available():
+        with _device_commands_lock:
+            if command_id in _device_commands_store:
+                return dict(_device_commands_store[command_id])
+        if firestore_service.is_available:
+            try:
+                cmd = firestore_service.get_device_command(command_id)
+                if cmd:
+                    with _device_commands_lock:
+                        _device_commands_store[command_id] = dict(cmd)
+                    return dict(cmd)
+            except Exception as e:
+                logger.debug("Firestore get_device_command_by_id notice: %s", e)
+        return None
+
     with get_db_cursor(dict_cursor=True) as cursor:
         cursor.execute("SELECT * FROM device_commands WHERE command_id = %s", (command_id,))
         row = cursor.fetchone()

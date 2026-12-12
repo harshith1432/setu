@@ -18,6 +18,7 @@ class ApiService {
   String? _authToken;
 
   void setCustomHost(String? host) {
+    _workingBaseUrl = null;
     if (host != null && host.trim().isNotEmpty) {
       String clean = host.trim();
       if (!clean.startsWith('http://') && !clean.startsWith('https://')) {

@@ -3,6 +3,7 @@ from typing import Optional, List, Dict, Any
 from app.models.schemas import (
     SetpointsUpdate,
     ManualActuatorOverride,
+    DeviceStateSyncPayload,
     ShedOverview,
     DeviceCommandCreate,
     DeviceCommandAck,
@@ -202,6 +203,30 @@ def manual_actuator_override(
         caller_user=caller_identifier
     )
     return result
+
+@router.get("/{shed_id}/device-state", response_model=Dict[str, Any])
+def get_device_actuator_state(
+    shed_id: str,
+    auth_info: dict = Depends(verify_device_or_operator_auth)
+):
+    """
+    Authoritative actuator & target polling endpoint for ESP32 / USB serial bridge nodes.
+    Enforces X-Device-Key or operator Bearer authentication and safety interlocks.
+    """
+    return telemetry_service.get_device_actuator_state(shed_id)
+
+@router.post("/{shed_id}/device-state", response_model=Dict[str, Any])
+def report_device_actuator_state(
+    shed_id: str,
+    payload: DeviceStateSyncPayload,
+    auth_info: dict = Depends(verify_device_or_operator_auth)
+):
+    """
+    Hardware state synchronization endpoint allowing ESP32 or USB bridge nodes
+    to report applied GPIO/PWM pin states, acknowledge commands, or push telemetry.
+    """
+    body = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    return telemetry_service.report_device_state(shed_id, body)
 
 @router.post("/{shed_id}/alerts/test")
 def test_alert_dispatch(

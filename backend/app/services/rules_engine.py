@@ -245,6 +245,9 @@ class RulesEngine:
             else:
                 new_actuators.cooler = False
 
+        # Coupled water pump / motor tracks cooler relay state
+        new_actuators.motor = bool(new_actuators.cooler)
+
         return (overall_status, headline, subline, new_actuators, photoperiod_mode)
 
 rules_engine = RulesEngine()

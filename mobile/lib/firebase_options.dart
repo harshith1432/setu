@@ -33,10 +33,7 @@ class DefaultFirebaseOptions {
       case TargetPlatform.android:
         return android;
       case TargetPlatform.iOS:
-        throw UnsupportedError(
-          'DefaultFirebaseOptions have not been configured for ios - '
-          'you can reconfigure this by running the FlutterFire CLI again.',
-        );
+        return ios;
       case TargetPlatform.macOS:
         throw UnsupportedError(
           'DefaultFirebaseOptions have not been configured for macos - '
@@ -78,6 +75,22 @@ class DefaultFirebaseOptions {
     messagingSenderId: '97434241991',
     projectId: 'setu-a767c',
     storageBucket: 'setu-a767c.firebasestorage.app',
+  );
+
+  static const String _iosClientId =
+      String.fromEnvironment('FIREBASE_IOS_CLIENT_ID');
+
+  static FirebaseOptions get ios => FirebaseOptions(
+    apiKey: const String.fromEnvironment('FIREBASE_IOS_API_KEY'),
+    appId: const String.fromEnvironment(
+      'FIREBASE_IOS_APP_ID',
+      defaultValue: '1:97434241991:ios:0000000000000000000000',
+    ),
+    messagingSenderId: '97434241991',
+    projectId: 'setu-a767c',
+    storageBucket: 'setu-a767c.firebasestorage.app',
+    iosClientId: _iosClientId.isNotEmpty ? _iosClientId : null,
+    iosBundleId: 'io.sericare.setu',
   );
 
   static FirebaseOptions get windows => FirebaseOptions(

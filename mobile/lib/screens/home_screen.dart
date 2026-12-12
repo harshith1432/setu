@@ -502,11 +502,17 @@ class HomeScreen extends StatelessWidget {
                     const SizedBox(width: 8),
                     Flexible(
                       child: Text(
-                        l10n.translate('autoActive'),
+                        provider.isAutoMode ? l10n.translate('autoActive') : '● Manual Override',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.end,
-                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF2E7D32)),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: provider.isAutoMode
+                              ? const Color(0xFF2E7D32)
+                              : const Color(0xFFE65100),
+                        ),
                       ),
                     ),
                   ],
@@ -516,20 +522,81 @@ class HomeScreen extends StatelessWidget {
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      _buildEquipmentChip(Icons.ac_unit_rounded, 'Cooler', shed.actuators.cooler ? 'Running' : 'Off', shed.actuators.cooler),
+                      _buildEquipmentChip(
+                        Icons.ac_unit_rounded,
+                        'Cooler + Motor',
+                        shed.actuators.cooler ? 'Motor ON' : 'Off',
+                        shed.actuators.cooler,
+                        onTap: () => _toggleEquipment(context, provider, 'cooler', 'Cooler + Motor'),
+                      ),
                       const SizedBox(width: 8),
-                      _buildEquipmentChip(Icons.air_rounded, 'Vent Fan', shed.actuators.fan ? 'Running' : 'Standby', shed.actuators.fan),
+                      _buildEquipmentChip(
+                        Icons.air_rounded,
+                        'Vent Fan',
+                        shed.actuators.fan ? 'Running' : 'Standby',
+                        shed.actuators.fan,
+                        onTap: () => _toggleEquipment(context, provider, 'fan', 'Vent Fan'),
+                      ),
                       const SizedBox(width: 8),
-                      _buildEquipmentChip(Icons.local_fire_department_rounded, 'Heater', shed.actuators.heater ? 'Running' : 'Off', shed.actuators.heater),
+                      _buildEquipmentChip(
+                        Icons.local_fire_department_rounded,
+                        'Heater',
+                        shed.actuators.heater ? 'Running' : 'Off',
+                        shed.actuators.heater,
+                        onTap: () => _toggleEquipment(context, provider, 'heater', 'Heater'),
+                      ),
                       const SizedBox(width: 8),
                       _buildEquipmentChip(
                         Icons.lightbulb_rounded,
                         'Bulb (PWM)',
                         shed.actuators.light ? '${shed.actuators.lightBrightness}%' : 'Off',
                         shed.actuators.light,
+                        onTap: () => _toggleEquipment(context, provider, 'light', 'Bulb (PWM)'),
                       ),
                     ],
                   ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Tap any device to toggle relay immediately',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10, color: Color(0xFF5A695C)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    InkWell(
+                      onTap: onOpenManual,
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFE8F5E9),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFA5D6A7)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.tune_rounded, size: 13, color: Color(0xFF1B5E20)),
+                            SizedBox(width: 4),
+                            Text(
+                              'Manual Controls',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF1B5E20),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -584,34 +651,86 @@ class HomeScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildEquipmentChip(IconData icon, String name, String state, bool active) {
-    return Container(
-      width: 100,
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: active ? const Color(0xFFE0F2F1) : const Color(0xFFF9FBF8),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: active ? const Color(0xFF80CBC4) : const Color(0xFFE0E7DC),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, size: 20, color: active ? const Color(0xFF00695C) : const Color(0xFF5A695C)),
-          const SizedBox(height: 4),
-          Text(name, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis),
-          Text(
-            state,
-            style: TextStyle(
-              fontSize: 9,
-              fontWeight: active ? FontWeight.w700 : FontWeight.normal,
-              color: active ? const Color(0xFF00695C) : const Color(0xFF5A695C),
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+  void _toggleEquipment(
+    BuildContext context,
+    SetuProvider provider,
+    String actuator,
+    String displayName,
+  ) {
+    final wasCoolerOn = provider.shedData.actuators.cooler;
+    final wasHeaterOn = provider.shedData.actuators.heater;
+    provider.toggleActuator(actuator);
+
+    final updated = provider.shedData.actuators;
+    final isOn = actuator == 'cooler'
+        ? updated.cooler
+        : actuator == 'heater'
+            ? updated.heater
+            : actuator == 'light'
+                ? updated.light
+                : updated.fan;
+
+    String? interlock;
+    if (actuator == 'cooler' && isOn && wasHeaterOn) {
+      interlock = ' (Safety interlock: Heater OFF)';
+    } else if (actuator == 'heater' && isOn && wasCoolerOn) {
+      interlock = ' (Safety interlock: Cooler + Motor OFF)';
+    }
+
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger != null) {
+      messenger.clearSnackBars();
+      messenger.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          backgroundColor:
+              interlock != null ? const Color(0xFFE65100) : const Color(0xFF2E7D32),
+          content: Text(
+            '$displayName switched ${isOn ? "ON" : "OFF"}${interlock ?? ""}',
           ),
-        ],
+        ),
+      );
+    }
+  }
+
+  Widget _buildEquipmentChip(
+    IconData icon,
+    String name,
+    String state,
+    bool active, {
+    VoidCallback? onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 108),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: active ? const Color(0xFFE0F2F1) : const Color(0xFFF9FBF8),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: active ? const Color(0xFF80CBC4) : const Color(0xFFE0E7DC),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 20, color: active ? const Color(0xFF00695C) : const Color(0xFF5A695C)),
+            const SizedBox(height: 4),
+            Text(name, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis),
+            Text(
+              state,
+              style: TextStyle(
+                fontSize: 9,
+                fontWeight: active ? FontWeight.w700 : FontWeight.normal,
+                color: active ? const Color(0xFF00695C) : const Color(0xFF5A695C),
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+        ),
       ),
     );
   }

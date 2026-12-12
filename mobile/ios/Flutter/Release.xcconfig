@@ -1,0 +1,4 @@
+#include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"
+#include "Generated.xcconfig"
+FIREBASE_IOS_CLIENT_ID =
+FIREBASE_IOS_REVERSED_CLIENT_ID = io.sericare.setu

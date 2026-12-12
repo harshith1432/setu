@@ -266,6 +266,9 @@ class FirestoreService {
     required String shedId,
     required String actuator,
     required bool state,
+    ActuatorStates? actuators,
+    bool isAutoMode = false,
+    int? value,
     String? source,
   }) async {
     if (!isAvailable) return false;
@@ -273,28 +276,62 @@ class FirestoreService {
       final cmdRef = firestore.collection('device_commands').doc();
       final nowIso = DateTime.now().toUtc().isoformat();
 
+      final Map<String, dynamic> actuatorsMap = actuators != null
+          ? actuators.toJson()
+          : {
+              actuator: state,
+              if (actuator == 'cooler') 'motor': state,
+              if (actuator == 'cooler' && state) 'heater': false,
+              if (actuator == 'heater' && state) 'cooler': false,
+              if (actuator == 'heater' && state) 'motor': false,
+              if (value != null) 'light_brightness': value,
+            };
+
       await cmdRef.set({
         'command_id': cmdRef.id,
         'shed_id': shedId,
         'actuator': actuator,
         'state': state ? 1 : 0,
+        if (value != null) 'value': value,
+        'actuators': actuatorsMap,
+        'is_auto_mode': isAutoMode,
         'source': source ?? 'mobile_app',
         'status': 'PENDING',
         'created_at': nowIso,
       });
 
-      // Optimistically update shed actuator state
+      // Optimistically update shed actuator state including motor, light_brightness & mode
       final shedRef = firestore.collection('sheds').doc(shedId);
       await shedRef.set({
-        'actuators': {
-          actuator: state,
-        },
+        'is_auto_mode': isAutoMode,
+        'actuators': actuatorsMap,
         'updated_at': nowIso,
       }, SetOptions(merge: true));
 
       return true;
     } catch (e) {
       debugPrint('issueActuatorCommand error: $e');
+      return false;
+    }
+  }
+
+  /// Persist Auto/Manual control mode changes to the shed document in Firestore.
+  Future<bool> updateShedAutoMode({
+    required String shedId,
+    required bool isAutoMode,
+    ActuatorStates? actuators,
+  }) async {
+    if (!isAvailable) return false;
+    try {
+      final nowIso = DateTime.now().toUtc().isoformat();
+      await firestore.collection('sheds').doc(shedId).set({
+        'is_auto_mode': isAutoMode,
+        if (actuators != null) 'actuators': actuators.toJson(),
+        'updated_at': nowIso,
+      }, SetOptions(merge: true));
+      return true;
+    } catch (e) {
+      debugPrint('updateShedAutoMode error: $e');
       return false;
     }
   }

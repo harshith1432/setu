@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_sign_in/google_sign_in.dart';
@@ -15,15 +16,31 @@ import '../services/location_weather_service.dart';
 
 class SetuProvider with ChangeNotifier {
   static const _secureStorage = FlutterSecureStorage();
+  static const String _googleServerClientId =
+      '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com';
+  static const String _iosGoogleClientId =
+      String.fromEnvironment('FIREBASE_IOS_CLIENT_ID');
+
   final ApiService _apiService = ApiService();
   ApiService get apiService => _apiService;
   final FirestoreService _firestoreService = FirestoreService();
   FirestoreService get firestoreService => _firestoreService;
   final LocationWeatherService _weatherService = LocationWeatherService();
-  final GoogleSignIn _googleSignIn = GoogleSignIn(
-    serverClientId: '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com',
-    scopes: ['email', 'profile'],
-  );
+
+  // Lazily constructed so iOS does not touch GIDSignIn before GoogleService-Info.plist is checked.
+  GoogleSignIn? _googleSignInInstance;
+  GoogleSignIn get _googleSignIn {
+    _googleSignInInstance ??= GoogleSignIn(
+      clientId: (!kIsWeb &&
+              defaultTargetPlatform == TargetPlatform.iOS &&
+              _iosGoogleClientId.isNotEmpty)
+          ? _iosGoogleClientId
+          : null,
+      serverClientId: _googleServerClientId,
+      scopes: const ['email', 'profile'],
+    );
+    return _googleSignInInstance!;
+  }
 
   LiveWeatherData? _liveWeather;
   bool _isLoadingWeather = false;
@@ -349,7 +366,7 @@ class SetuProvider with ChangeNotifier {
     if (!isFirebaseReady) {
       return (
         success: false,
-        message: 'Firebase is not configured yet. Add google-services.json under mobile/android/app and rebuild.',
+        message: 'Firebase is not configured yet. Add google-services.json (Android) or GoogleService-Info.plist (iOS) and rebuild.',
         codeSent: false,
       );
     }
@@ -440,6 +457,18 @@ class SetuProvider with ChangeNotifier {
   String? _pendingGoogleId;
 
   Future<({bool success, bool needsFarmSetup, String message, String? defaultName, String? email})> signInWithGoogle() async {
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        !isFirebaseReady &&
+        _iosGoogleClientId.isEmpty) {
+      return (
+        success: false,
+        needsFarmSetup: false,
+        message: 'Google Sign-In on iOS requires GoogleService-Info.plist in ios/Runner/ (or FIREBASE_IOS_CLIENT_ID). Use Mobile OTP or Password login meanwhile.',
+        defaultName: null,
+        email: null,
+      );
+    }
     try {
       // 1. Force Google account selection picker by signing out any cached session first
       try {
@@ -939,7 +968,9 @@ class SetuProvider with ChangeNotifier {
     final firebaseAuth = _firebaseAuthSafe;
     if (firebaseAuth != null) {
       await firebaseAuth.signOut();
-      await _googleSignIn.signOut();
+      try {
+        await _googleSignIn.signOut();
+      } catch (_) {}
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('is_logged_in');
@@ -1149,8 +1180,10 @@ class SetuProvider with ChangeNotifier {
     // Update AI advice to match active precautions
     if (cooler) {
       _aiAdvice = _aiAdvice.copyWith(
-        currentAction: 'Cooling is ON (Target: ${_tempSetPoint.toStringAsFixed(1)}°C)',
-        whyText: 'Shed temperature is ${curTemp.toStringAsFixed(1)}°C, which is above your setpoint of ${_tempSetPoint.toStringAsFixed(1)}°C. Coolers are actively running to lower temperature.',
+        currentAction: 'Cooler & Motor Pump ON (${auto ? 'Target: ${_tempSetPoint.toStringAsFixed(1)}°C' : 'Manual Override'})',
+        whyText: auto
+            ? 'Shed temperature is ${curTemp.toStringAsFixed(1)}°C, which is above your setpoint of ${_tempSetPoint.toStringAsFixed(1)}°C. Cooler and water motor pump are actively running to lower temperature.'
+            : 'Manual override active: Evaporative cooler and water motor pump are running.',
         targetDescription: 'Targeting ${_tempSetPoint.toStringAsFixed(1)}°C and ${_humSetPoint.toInt()}% humidity for healthy growth.',
       );
     } else if (heater) {
@@ -1219,6 +1252,11 @@ class SetuProvider with ChangeNotifier {
       airQualityTarget: _airQualitySetPoint,
       lightLuxTarget: _lightLuxSetPoint,
       lightBrightness: _lightBrightness,
+    );
+    _firestoreService.updateShedAutoMode(
+      shedId: _shedData.shedId,
+      isAutoMode: auto,
+      actuators: _shedData.actuators,
     );
     notifyListeners();
   }
@@ -1308,23 +1346,34 @@ class SetuProvider with ChangeNotifier {
 
   void setLightBrightness(int brightness) {
     markUserAction();
+    _isAutoMode = false;
     _lightBrightness = brightness.clamp(0, 100);
     final isLit = _lightBrightness > 0;
+    final nextActuators = ActuatorStates(
+      cooler: _shedData.actuators.cooler,
+      fan: _shedData.actuators.fan,
+      heater: _shedData.actuators.heater,
+      light: isLit,
+      lightBrightness: _lightBrightness,
+    );
     _syncTargetsIntoShedData(
       isAutoMode: false,
-      actuators: ActuatorStates(
-        cooler: _shedData.actuators.cooler,
-        fan: _shedData.actuators.fan,
-        heater: _shedData.actuators.heater,
-        light: isLit,
-        lightBrightness: _lightBrightness,
-      ),
+      actuators: nextActuators,
     );
     _apiService.manualActuatorOverride(
       _shedData.shedId,
       'light_brightness',
       isLit,
       value: _lightBrightness,
+    );
+    _firestoreService.issueActuatorCommand(
+      shedId: _shedData.shedId,
+      actuator: 'light_brightness',
+      state: isLit,
+      actuators: nextActuators,
+      isAutoMode: false,
+      value: _lightBrightness,
+      source: 'mobile_app',
     );
     notifyListeners();
   }
@@ -1362,7 +1411,8 @@ class SetuProvider with ChangeNotifier {
 
   void toggleActuator(String actuator) {
     markUserAction();
-    if (_isAutoMode) return;
+    // Clicking any actuator automatically switches to Manual Control override
+    _isAutoMode = false;
 
     bool nextCooler = _shedData.actuators.cooler;
     bool nextFan = _shedData.actuators.fan;
@@ -1384,15 +1434,17 @@ class SetuProvider with ChangeNotifier {
       _lightBrightness = nextBrightness;
     }
 
+    final nextActuators = ActuatorStates(
+      cooler: nextCooler,
+      fan: nextFan,
+      heater: nextHeater,
+      light: nextLight,
+      lightBrightness: nextBrightness,
+    );
+
     _syncTargetsIntoShedData(
       isAutoMode: false,
-      actuators: ActuatorStates(
-        cooler: nextCooler,
-        fan: nextFan,
-        heater: nextHeater,
-        light: nextLight,
-        lightBrightness: nextBrightness,
-      ),
+      actuators: nextActuators,
     );
 
     final nextState = actuator == 'cooler'
@@ -1402,11 +1454,19 @@ class SetuProvider with ChangeNotifier {
             : actuator == 'light'
                 ? nextLight
                 : nextFan;
-    _apiService.manualActuatorOverride(_shedData.shedId, actuator, nextState);
+    _apiService.manualActuatorOverride(
+      _shedData.shedId,
+      actuator,
+      nextState,
+      value: actuator == 'light' ? nextBrightness : null,
+    );
     _firestoreService.issueActuatorCommand(
       shedId: _shedData.shedId,
       actuator: actuator,
       state: nextState,
+      actuators: nextActuators,
+      isAutoMode: false,
+      value: actuator == 'light' ? nextBrightness : null,
       source: 'mobile_app',
     );
     _syncTelemetryToBackend();

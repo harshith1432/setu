@@ -412,28 +412,203 @@ class FirestoreService:
             logger.debug("Failed to record audit log in Firestore: %s", e)
             return None
 
-    def create_device_command(self, shed_id: str, actuator: str, state: int, source: str = "backend", correlation_id: Optional[str] = None) -> Optional[str]:
-        """Record device control command in Firestore."""
+    @staticmethod
+    def _parse_iso_dt(value: Any) -> Optional[datetime]:
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        if isinstance(value, str) and value.strip():
+            try:
+                dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+        return None
+
+    def create_device_command(
+        self,
+        shed_id: str,
+        actuator: Optional[str] = None,
+        state: Any = None,
+        source: str = "backend",
+        correlation_id: Optional[str] = None,
+        *,
+        command_id: Optional[str] = None,
+        device_id: Optional[str] = None,
+        requested_by: Optional[str] = None,
+        command_type: Optional[str] = None,
+        command_payload: Optional[Dict[str, Any]] = None,
+        status: Optional[str] = None,
+        created_at: Optional[Any] = None,
+        expires_at: Optional[Any] = None,
+    ) -> Optional[str]:
+        """Record device control command in Firestore `device_commands` collection."""
         if not self.is_available:
             return None
 
         try:
-            doc_ref = self._db.collection("device_commands").document()
-            data = {
+            col = self._db.collection("device_commands")
+            doc_ref = col.document(command_id) if command_id else col.document()
+            now_dt = datetime.now(timezone.utc)
+            created_iso = (
+                created_at.isoformat() if isinstance(created_at, datetime)
+                else (created_at or now_dt.isoformat())
+            )
+            expires_iso = (
+                expires_at.isoformat() if isinstance(expires_at, datetime)
+                else (expires_at or (now_dt + timedelta(seconds=300)).isoformat())
+            )
+            resolved_device = device_id or f"esp32_{shed_id}"
+            resolved_payload = dict(command_payload) if isinstance(command_payload, dict) else {}
+            if actuator is not None and "actuator" not in resolved_payload:
+                resolved_payload["actuator"] = actuator
+            if state is not None and "state" not in resolved_payload:
+                resolved_payload["state"] = state
+
+            data: Dict[str, Any] = {
                 "command_id": doc_ref.id,
+                "device_id": resolved_device,
                 "shed_id": shed_id,
-                "actuator": actuator,
-                "state": state,
+                "requested_by": requested_by or source,
+                "command_type": command_type or "SET_ACTUATOR",
+                "command_payload": resolved_payload,
                 "source": source,
                 "correlation_id": correlation_id or "",
-                "status": "SENT",
-                "created_at": datetime.now(timezone.utc).isoformat()
+                "status": status or ("QUEUED" if command_payload is not None else "SENT"),
+                "created_at": created_iso,
+                "expires_at": expires_iso,
+                "acknowledged_at": None,
+                "applied_at": None,
+                "error_message": None,
             }
-            doc_ref.set(data)
+            if actuator is not None:
+                data["actuator"] = actuator
+            if state is not None:
+                data["state"] = state
+
+            doc_ref.set(data, merge=True)
             return doc_ref.id
         except Exception as e:
             logger.debug("Failed to record device command in Firestore: %s", e)
             return None
+
+    def get_device_command(self, command_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a single device command by command_id from Firestore."""
+        if not self.is_available or not command_id:
+            return None
+        try:
+            doc = self._db.collection("device_commands").document(command_id).get()
+            if doc.exists:
+                data = doc.to_dict() or {}
+                data.setdefault("command_id", doc.id)
+                return data
+            docs = list(
+                self._db.collection("device_commands")
+                .where("command_id", "==", command_id)
+                .limit(1)
+                .stream()
+            )
+            if docs:
+                data = docs[0].to_dict() or {}
+                data.setdefault("command_id", docs[0].id)
+                return data
+        except Exception as e:
+            logger.debug("Firestore get_device_command error: %s", e)
+        return None
+
+    def acknowledge_device_command(
+        self,
+        command_id: str,
+        device_id: str,
+        status: str,
+        error_message: Optional[str] = None,
+        applied_state: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Updates device command acknowledgement/applied status in Firestore `device_commands`."""
+        if not self.is_available or not command_id:
+            return None
+        try:
+            doc_ref = self._db.collection("device_commands").document(command_id)
+            doc = doc_ref.get()
+            if not doc.exists:
+                docs = list(
+                    self._db.collection("device_commands")
+                    .where("command_id", "==", command_id)
+                    .limit(1)
+                    .stream()
+                )
+                if not docs:
+                    return None
+                doc = docs[0]
+                doc_ref = doc.reference
+
+            cmd = dict(doc.to_dict() or {})
+            cmd.setdefault("command_id", doc.id)
+            if cmd.get("device_id") and cmd.get("device_id") != device_id:
+                logger.warning("Firestore device mismatch acknowledging %s: %s vs %s", command_id, device_id, cmd.get("device_id"))
+                return None
+
+            now_dt = datetime.now(timezone.utc)
+            exp_dt = self._parse_iso_dt(cmd.get("expires_at"))
+            resolved_status = status
+            if exp_dt is not None and exp_dt < now_dt and resolved_status not in ("REJECTED", "FAILED"):
+                resolved_status = "EXPIRED"
+
+            now_iso = now_dt.isoformat()
+            updates: Dict[str, Any] = {
+                "status": resolved_status,
+                "acknowledged_at": now_iso,
+                "updated_at": now_iso,
+            }
+            if error_message is not None:
+                updates["error_message"] = error_message
+            if resolved_status == "APPLIED":
+                updates["applied_at"] = now_iso
+            if applied_state is not None:
+                updates["applied_state"] = applied_state
+
+            doc_ref.set(updates, merge=True)
+            cmd.update(updates)
+            return cmd
+        except Exception as e:
+            logger.debug("Firestore acknowledge_device_command error: %s", e)
+            return None
+
+    def get_pending_device_commands(
+        self,
+        device_id: str,
+        shed_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Returns valid, non-expired pending commands (QUEUED/SENT) from Firestore `device_commands`."""
+        if not self.is_available:
+            return []
+        try:
+            col = self._db.collection("device_commands")
+            if device_id:
+                docs = col.where("device_id", "==", device_id).stream()
+            elif shed_id:
+                docs = col.where("shed_id", "==", shed_id).stream()
+            else:
+                return []
+
+            now_dt = datetime.now(timezone.utc)
+            pending: List[Dict[str, Any]] = []
+            for d in docs:
+                data = dict(d.to_dict() or {})
+                data.setdefault("command_id", d.id)
+                if shed_id and data.get("shed_id") != shed_id:
+                    continue
+                if data.get("status") not in ("QUEUED", "SENT"):
+                    continue
+                exp_dt = self._parse_iso_dt(data.get("expires_at"))
+                if exp_dt is not None and exp_dt <= now_dt:
+                    continue
+                pending.append(data)
+
+            pending.sort(key=lambda c: str(c.get("created_at") or ""))
+            return pending
+        except Exception as e:
+            logger.debug("Firestore get_pending_device_commands error: %s", e)
+            return []
 
     # =========================================================================
     # 5. USER & AUTHENTICATION MANAGEMENT
@@ -804,13 +979,85 @@ class FirestoreService:
             return False
         try:
             self._db.collection("sheds").document(shed_id).set({
+                "shed_id": shed_id,
                 "settings": settings_data,
+                "is_auto_mode": bool(settings_data.get("is_auto_mode", True)),
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }, merge=True)
             return True
         except Exception as e:
             logger.warning("Firestore update_shed_settings error: %s", e)
             return False
+
+    def get_shed_settings(self, shed_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves persisted custom settings map from sheds/{shed_id} in Firestore."""
+        doc_data = self.get_shed_actuators(shed_id)
+        if not doc_data:
+            return None
+        settings_map = doc_data.get("settings")
+        if isinstance(settings_map, dict):
+            res = dict(settings_map)
+            res.setdefault("shed_id", shed_id.strip().lower())
+            return res
+        return None
+
+    def update_shed_actuators(self, shed_id: str, actuator_state: Dict[str, Any]) -> bool:
+        """Merges actuators, is_auto_mode, and updated_at onto sheds/{shed_id} in Firestore."""
+        if not self.is_available or not shed_id:
+            return False
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            raw_act = actuator_state.get("actuators")
+            if isinstance(raw_act, dict):
+                actuators_map = dict(raw_act)
+            else:
+                actuators_map = {
+                    k: actuator_state[k]
+                    for k in ("cooler", "motor", "fan", "heater", "light", "light_brightness")
+                    if k in actuator_state
+                }
+
+            if "cooler" in actuators_map and "motor" not in actuators_map:
+                actuators_map["motor"] = bool(actuators_map["cooler"])
+
+            payload: Dict[str, Any] = {
+                "shed_id": shed_id,
+                "updated_at": now_iso,
+            }
+            if actuators_map:
+                payload["actuators"] = actuators_map
+            if "is_auto_mode" in actuator_state:
+                payload["is_auto_mode"] = bool(actuator_state["is_auto_mode"])
+            for field in (
+                "temp_target",
+                "humidity_target",
+                "is_advanced_mode",
+                "air_quality_target",
+                "light_lux_target",
+                "hardware_applied_state",
+                "last_device_sync_at",
+            ):
+                if field in actuator_state and actuator_state[field] is not None:
+                    payload[field] = actuator_state[field]
+
+            self._db.collection("sheds").document(shed_id).set(payload, merge=True)
+            return True
+        except Exception as e:
+            logger.warning("Firestore update_shed_actuators error: %s", e)
+            return False
+
+    def get_shed_actuators(self, shed_id: str) -> Optional[Dict[str, Any]]:
+        """Fetches sheds/{shed_id} document from Cloud Firestore."""
+        if not self.is_available or not shed_id:
+            return None
+        try:
+            doc = self._db.collection("sheds").document(shed_id).get()
+            if doc.exists:
+                data = doc.to_dict() or {}
+                return {"id": doc.id, "shed_id": data.get("shed_id") or doc.id, **data}
+        except Exception as e:
+            logger.debug("Firestore get_shed_actuators error: %s", e)
+        return None
 
     def save_product(self, product_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Creates or updates a product in Firestore."""

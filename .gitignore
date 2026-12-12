@@ -147,8 +147,12 @@ uploads/
 credentials/
 *firebase-adminsdk*.json
 *client_secret*.json
+mobile/ios/Runner/GoogleService-Info.plist
 
-
+# ESP32 / PlatformIO Firmware Secrets & Build Cache
+.pio/
+**/.pio/
+firmware/esp32_setu/include/secrets.h
 
 # Scratch temporary scripts
 scratch/

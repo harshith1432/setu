@@ -5,6 +5,9 @@ class ActuatorStates {
   final bool light;
   final int lightBrightness;
 
+  /// Water pump / motor runs together with the evaporative cooler relay.
+  bool get motor => cooler;
+
   ActuatorStates({
     this.cooler = false,
     this.fan = false,
@@ -15,12 +18,23 @@ class ActuatorStates {
 
   factory ActuatorStates.fromJson(Map<String, dynamic> json) {
     return ActuatorStates(
-      cooler: json['cooler'] ?? false,
+      cooler: json['cooler'] ?? json['motor'] ?? false,
       fan: json['fan'] ?? false,
       heater: json['heater'] ?? false,
       light: json['light'] ?? false,
       lightBrightness: json['light_brightness'] ?? (json['light'] == true ? 35 : 0),
     );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'cooler': cooler,
+      'motor': cooler,
+      'fan': fan,
+      'heater': heater,
+      'light': light,
+      'light_brightness': lightBrightness,
+    };
   }
 }
 

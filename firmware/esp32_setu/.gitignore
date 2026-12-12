@@ -1,0 +1,6 @@
+# PlatformIO build & IDE caches
+.pio/
+.vscode/
+
+# Local device secrets (copied from include/secrets.h.example)
+include/secrets.h

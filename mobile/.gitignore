@@ -49,3 +49,4 @@ app.*.map.json
 
 mobile/android/app/google-services.json
 /home/nihal-ubuntu/Desktop/Development/Seva First Innovation/setu/mobile/android/app/google-services.json
+ios/Runner/GoogleService-Info.plist

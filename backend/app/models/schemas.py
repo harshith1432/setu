@@ -117,6 +117,7 @@ class FirstLoginResetPasswordRequest(BaseModel):
 # --- Environmental & Control Schemas ---
 class ActuatorStates(BaseModel):
     cooler: bool = False
+    motor: bool = False
     fan: bool = False
     heater: bool = False
     light: bool = False
@@ -157,6 +158,29 @@ class ManualActuatorOverride(BaseModel):
     actuator: str  # "cooler", "fan", "heater", "light", "light_brightness"
     state: bool = False
     value: Optional[int] = None  # for light_brightness PWM 0-100
+
+class DeviceStateSyncPayload(BaseModel):
+    device_id: Optional[str] = None
+    command_id: Optional[str] = None
+    status: Optional[str] = "APPLIED"
+    error_message: Optional[str] = None
+    is_auto_mode: Optional[bool] = None
+    cooler: Optional[bool] = None
+    motor: Optional[bool] = None
+    fan: Optional[bool] = None
+    heater: Optional[bool] = None
+    light: Optional[bool] = None
+    light_brightness: Optional[int] = Field(None, ge=0, le=100)
+    applied_state: Optional[Dict[str, Any]] = None
+    temperature: Optional[float] = Field(None, ge=0.0, le=60.0)
+    humidity: Optional[float] = Field(None, ge=0.0, le=100.0)
+    air_quality: Optional[float] = Field(None, ge=0.0, le=100.0)
+    light_lux: Optional[float] = Field(None, ge=0.0, le=500.0)
+    outside_temperature: Optional[float] = None
+    outside_humidity: Optional[float] = None
+    sequence_number: Optional[int] = None
+
+    model_config = {"extra": "allow"}
 
 # --- Command Lifecycle Schemas ---
 class CommandStatus(str, Enum):

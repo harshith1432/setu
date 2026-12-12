@@ -18,7 +18,10 @@ from app.services.db_service import (
     get_latest_telemetry_reading_from_db,
     get_farmers_by_shed_id,
     create_device_command,
+    acknowledge_device_command,
     update_device_heartbeat,
+    get_shed_settings,
+    save_shed_settings,
 )
 from app.services.whatsapp_alerts import alert_service
 from app.services.voice_service import voice_service
@@ -104,8 +107,95 @@ class TelemetryService:
                 "air_quality_target": 80.0,
                 "light_lux_target": 25.0,
                 "actuators": ActuatorStates(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         return self.sheds[shed_id]
+
+    @staticmethod
+    def _normalize_actuators(act: ActuatorStates) -> ActuatorStates:
+        cooler = bool(getattr(act, "cooler", False))
+        heater = bool(getattr(act, "heater", False))
+        if cooler and heater:
+            heater = False
+        fan = bool(getattr(act, "fan", False))
+        light_brightness = max(0, min(100, int(getattr(act, "light_brightness", 0) or 0)))
+        light = bool(getattr(act, "light", False))
+        if not light:
+            light_brightness = 0
+        return ActuatorStates(
+            cooler=cooler,
+            motor=cooler,
+            fan=fan,
+            heater=heater,
+            light=light,
+            light_brightness=light_brightness,
+        )
+
+    @staticmethod
+    def _actuators_to_dict(act: ActuatorStates) -> Dict[str, Any]:
+        cooler = bool(getattr(act, "cooler", False))
+        heater = bool(getattr(act, "heater", False)) and not cooler
+        light = bool(getattr(act, "light", False))
+        light_brightness = max(0, min(100, int(getattr(act, "light_brightness", 0) or 0))) if light else 0
+        return {
+            "cooler": cooler,
+            "motor": cooler,
+            "fan": bool(getattr(act, "fan", False)),
+            "heater": heater,
+            "light": light,
+            "light_brightness": light_brightness,
+        }
+
+    def _hydrate_shed_from_firestore(self, shed_id: str) -> Dict[str, Any]:
+        already_cached = shed_id in self.sheds
+        session = self._get_or_create_shed(shed_id)
+        if already_cached:
+            return session
+        try:
+            fs_doc = firestore_service.get_shed_actuators(shed_id)
+            if fs_doc:
+                act_map = fs_doc.get("actuators")
+                if not isinstance(act_map, dict) or not act_map:
+                    lr = fs_doc.get("latest_reading")
+                    act_map = lr if isinstance(lr, dict) else {}
+                if act_map:
+                    cooler = bool(act_map.get("cooler", False))
+                    heater = bool(act_map.get("heater", False))
+                    if cooler and heater:
+                        heater = False
+                    lb = max(0, min(100, int(act_map.get("light_brightness", 0) or 0)))
+                    light = bool(act_map.get("light", lb > 0))
+                    if not light:
+                        lb = 0
+                    session["actuators"] = ActuatorStates(
+                        cooler=cooler,
+                        motor=cooler,
+                        fan=bool(act_map.get("fan", False)),
+                        heater=heater,
+                        light=light,
+                        light_brightness=lb,
+                    )
+                if "is_auto_mode" in fs_doc:
+                    session["is_auto_mode"] = bool(fs_doc["is_auto_mode"])
+                if fs_doc.get("temp_target") is not None:
+                    session["temp_target"] = float(fs_doc["temp_target"])
+                if fs_doc.get("humidity_target") is not None:
+                    session["humidity_target"] = float(fs_doc["humidity_target"])
+                if fs_doc.get("is_advanced_mode") is not None:
+                    session["is_advanced_mode"] = bool(fs_doc["is_advanced_mode"])
+                if fs_doc.get("updated_at"):
+                    session["updated_at"] = fs_doc["updated_at"]
+                settings_doc = fs_doc.get("settings")
+                if isinstance(settings_doc, dict):
+                    if "is_auto_mode" not in fs_doc and "is_auto_mode" in settings_doc:
+                        session["is_auto_mode"] = bool(settings_doc["is_auto_mode"])
+                    if settings_doc.get("custom_temp_target") is not None and fs_doc.get("temp_target") is None:
+                        session["temp_target"] = float(settings_doc["custom_temp_target"])
+                    if settings_doc.get("custom_hum_target") is not None and fs_doc.get("humidity_target") is None:
+                        session["humidity_target"] = float(settings_doc["custom_hum_target"])
+        except Exception as e:
+            logger.debug("Firestore hydrate shed notice: %s", e)
+        return session
 
     def record_reading(self, payload: TelemetryPayload) -> ShedOverview:
         """
@@ -116,13 +206,12 @@ class TelemetryService:
         session = self._get_or_create_shed(payload.shed_id)
         current_stage = session.get("current_stage", 3)
 
-        from app.services.db_service import get_shed_settings
-        settings = get_shed_settings(payload.shed_id)
-        if settings:
-            is_advanced_mode = bool(settings.get("is_advanced_mode", False))
-            is_auto_mode = bool(settings.get("is_auto_mode", True))
-            custom_temp = settings.get("custom_temp_target")
-            custom_hum = settings.get("custom_hum_target")
+        shed_cfg = get_shed_settings(payload.shed_id)
+        if shed_cfg:
+            is_advanced_mode = bool(shed_cfg.get("is_advanced_mode", False))
+            is_auto_mode = bool(shed_cfg.get("is_auto_mode", True))
+            custom_temp = shed_cfg.get("custom_temp_target")
+            custom_hum = shed_cfg.get("custom_hum_target")
             if is_advanced_mode and custom_temp is not None:
                 temp_target = float(custom_temp)
                 hum_target = float(custom_hum or 75.0)
@@ -130,8 +219,8 @@ class TelemetryService:
                 stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
                 temp_target = round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
                 hum_target = round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = float(settings.get("custom_air_quality_target") or 80.0)
-            light_lux_target = float(settings.get("custom_light_lux_target") or 25.0)
+            air_quality_target = float(shed_cfg.get("custom_air_quality_target") or 80.0)
+            light_lux_target = float(shed_cfg.get("custom_light_lux_target") or 25.0)
         else:
             is_advanced_mode = session.get("is_advanced_mode", False)
             is_auto_mode = session.get("is_auto_mode", True)
@@ -141,7 +230,7 @@ class TelemetryService:
             air_quality_target = session.get("air_quality_target", 80.0)
             light_lux_target = session.get("light_lux_target", 25.0)
 
-        current_act = session.get("actuators", ActuatorStates())
+        current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
 
         # Evaluate deterministic rules engine
         status, headline, subline, next_actuators, photo_mode = rules_engine.evaluate(
@@ -159,6 +248,9 @@ class TelemetryService:
             air_quality_target=air_quality_target,
             light_lux_target=light_lux_target
         )
+        next_actuators = self._normalize_actuators(next_actuators)
+        active_act = next_actuators if is_auto_mode else current_act
+        active_dict = self._actuators_to_dict(active_act)
 
         reading_record = {
             "shed_id": payload.shed_id,
@@ -169,18 +261,19 @@ class TelemetryService:
             "light_lux": payload.light_lux if payload.light_lux is not None else 22.0,
             "outside_temp": payload.outside_temperature,
             "outside_hum": payload.outside_humidity,
-            "cooler": next_actuators.cooler if is_auto_mode else current_act.cooler,
-            "heater": next_actuators.heater if is_auto_mode else current_act.heater,
-            "fan": next_actuators.fan if is_auto_mode else current_act.fan,
-            "light": next_actuators.light if is_auto_mode else current_act.light,
-            "light_brightness": next_actuators.light_brightness if is_auto_mode else current_act.light_brightness,
+            "cooler": active_dict["cooler"],
+            "motor": active_dict["motor"],
+            "heater": active_dict["heater"],
+            "fan": active_dict["fan"],
+            "light": active_dict["light"],
+            "light_brightness": active_dict["light_brightness"],
             "mode": "AUTO" if is_auto_mode else "MANUAL"
         }
 
-        # Persist reading to Firestore (Primary) & PostgreSQL (Dual-Sync Backup)
+        # Persist reading to Firestore (Primary) & L1/PostgreSQL
         self.history.append(reading_record)
         try:
-            firestore_service.record_telemetry(shed_id, reading_record)
+            firestore_service.record_telemetry(payload.shed_id, reading_record)
         except Exception as e:
             logger.debug("Firestore telemetry record fallback: %s", e)
         save_telemetry_reading(reading_record)
@@ -192,8 +285,23 @@ class TelemetryService:
             except Exception:
                 pass
 
-        session["actuators"] = next_actuators if is_auto_mode else current_act
+        prev_dict = self._actuators_to_dict(current_act)
+        session["actuators"] = active_act
         session["photoperiod_mode"] = photo_mode
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        if is_auto_mode and active_dict != prev_dict:
+            try:
+                firestore_service.update_shed_actuators(
+                    payload.shed_id,
+                    {
+                        "actuators": active_dict,
+                        "is_auto_mode": True,
+                        "temp_target": temp_target,
+                        "humidity_target": hum_target,
+                    },
+                )
+            except Exception as e:
+                logger.debug("Firestore auto actuator sync notice: %s", e)
 
         # Check for temperature variation or microclimate anomaly
         if is_advanced_mode and temp_target is not None:
@@ -418,16 +526,15 @@ class TelemetryService:
         display_region = region_override or live_weather.get("region") or user_region
 
         # 3. Retrieve real-time telemetry from database or L1 cache
-        session = self._get_or_create_shed(shed_id)
+        session = self._hydrate_shed_from_firestore(shed_id)
         current_stage = session.get("current_stage") or user_stage or 3
 
-        from app.services.db_service import get_shed_settings, save_shed_settings
-        settings = get_shed_settings(shed_id)
-        if settings:
-            is_advanced_mode = bool(settings.get("is_advanced_mode", False))
-            is_auto_mode = bool(settings.get("is_auto_mode", True))
-            custom_temp = settings.get("custom_temp_target")
-            custom_hum = settings.get("custom_hum_target")
+        shed_cfg = get_shed_settings(shed_id)
+        if shed_cfg:
+            is_advanced_mode = bool(shed_cfg.get("is_advanced_mode", False))
+            is_auto_mode = bool(shed_cfg.get("is_auto_mode", True))
+            custom_temp = shed_cfg.get("custom_temp_target")
+            custom_hum = shed_cfg.get("custom_hum_target")
             if is_advanced_mode and custom_temp is not None:
                 temp_target = float(custom_temp)
                 hum_target = float(custom_hum or 75.0)
@@ -435,8 +542,8 @@ class TelemetryService:
                 stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
                 temp_target = round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
                 hum_target = round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = float(settings.get("custom_air_quality_target") or 80.0)
-            light_lux_target = float(settings.get("custom_light_lux_target") or 25.0)
+            air_quality_target = float(shed_cfg.get("custom_air_quality_target") or 80.0)
+            light_lux_target = float(shed_cfg.get("custom_light_lux_target") or 25.0)
         else:
             is_advanced_mode = session.get("is_advanced_mode", False)
             is_auto_mode = session.get("is_auto_mode", True)
@@ -458,14 +565,15 @@ class TelemetryService:
                     last_updated = datetime.fromisoformat(last_updated)
                 except Exception:
                     last_updated = datetime.now(timezone.utc)
-            db_actuators = ActuatorStates(
+            db_actuators = self._normalize_actuators(ActuatorStates(
                 cooler=bool(latest_reading.get("cooler", False)),
+                motor=bool(latest_reading.get("cooler", False)),
                 fan=bool(latest_reading.get("fan", False)),
                 heater=bool(latest_reading.get("heater", False)),
                 light=bool(latest_reading.get("light", False)),
                 light_brightness=int(latest_reading.get("light_brightness", 35 if latest_reading.get("light") else 0))
-            )
-            actuators = session.get("actuators") or db_actuators
+            ))
+            actuators = self._normalize_actuators(session.get("actuators") or db_actuators)
             if "is_auto_mode" not in session:
                 is_auto_mode = (latest_reading.get("mode", "AUTO") == "AUTO")
 
@@ -547,37 +655,57 @@ class TelemetryService:
         light_brightness: Optional[int] = None,
         caller_user: Optional[str] = "operator"
     ) -> ShedOverview:
-        from app.services.db_service import save_shed_settings
-        session = self._get_or_create_shed(shed_id)
-        session["is_auto_mode"] = is_auto
-        session["is_advanced_mode"] = is_advanced_mode
+        session = self._hydrate_shed_from_firestore(shed_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        session["is_auto_mode"] = bool(is_auto)
+        session["is_advanced_mode"] = bool(is_advanced_mode)
         session["temp_target"] = temp_target
         session["humidity_target"] = hum_target
+        session["updated_at"] = now_iso
         if air_quality_target is not None:
             session["air_quality_target"] = air_quality_target
         if light_lux_target is not None:
             session["light_lux_target"] = light_lux_target
+        current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
         if light_brightness is not None:
-            current_act = session.get("actuators", ActuatorStates())
-            current_act.light_brightness = light_brightness
-            current_act.light = light_brightness > 0
-            session["actuators"] = current_act
+            val = max(0, min(100, int(light_brightness)))
+            current_act.light_brightness = val
+            current_act.light = val > 0
+        current_act = self._normalize_actuators(current_act)
+        session["actuators"] = current_act
 
-        # Persist custom setpoints to PostgreSQL
+        # Persist custom setpoints to in-memory store + Cloud Firestore
         try:
             save_shed_settings(
                 shed_id=shed_id,
-                is_advanced_mode=is_advanced_mode,
-                is_auto_mode=is_auto,
+                is_advanced_mode=bool(is_advanced_mode),
+                is_auto_mode=bool(is_auto),
                 custom_temp_target=temp_target if is_advanced_mode else None,
                 custom_hum_target=hum_target if is_advanced_mode else None,
-                custom_air_quality_target=air_quality_target or 80.0,
-                custom_light_lux_target=light_lux_target or 25.0,
-                custom_light_brightness=light_brightness or 0,
+                custom_air_quality_target=air_quality_target or session.get("air_quality_target", 80.0),
+                custom_light_lux_target=light_lux_target or session.get("light_lux_target", 25.0),
+                custom_light_brightness=current_act.light_brightness,
                 updated_by=caller_user or "farmer"
             )
         except Exception as e:
             logger.warning("save_shed_settings error: %s", e)
+
+        # Merge updated actuator & auto-mode state onto Firestore sheds/{shed_id}
+        try:
+            firestore_service.update_shed_actuators(
+                shed_id,
+                {
+                    "actuators": self._actuators_to_dict(current_act),
+                    "is_auto_mode": bool(is_auto),
+                    "is_advanced_mode": bool(is_advanced_mode),
+                    "temp_target": temp_target,
+                    "humidity_target": hum_target,
+                    "air_quality_target": session.get("air_quality_target", 80.0),
+                    "light_lux_target": session.get("light_lux_target", 25.0),
+                },
+            )
+        except Exception as e:
+            logger.debug("Firestore update_shed_actuators error: %s", e)
 
         # Record command in safe lifecycle table for IoT nodes
         try:
@@ -587,8 +715,8 @@ class TelemetryService:
                 requested_by=caller_user or "operator",
                 command_type="SET_SETPOINTS",
                 command_payload={
-                    "is_auto_mode": is_auto,
-                    "is_advanced_mode": is_advanced_mode,
+                    "is_auto_mode": bool(is_auto),
+                    "is_advanced_mode": bool(is_advanced_mode),
                     "temp_target": temp_target,
                     "humidity_target": hum_target,
                     "air_quality_target": air_quality_target,
@@ -609,24 +737,28 @@ class TelemetryService:
         value: Optional[int] = None,
         caller_user: Optional[str] = "operator"
     ) -> ShedOverview:
-        session = self._get_or_create_shed(shed_id)
+        session = self._hydrate_shed_from_firestore(shed_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
         session["is_auto_mode"] = False
+        session["updated_at"] = now_iso
 
-        current_act = session.get("actuators", ActuatorStates())
+        current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
 
-        # Safety Interlocks: Cooler and Heater cannot be ON simultaneously
+        # Safety Interlocks: Cooler and Heater cannot be ON simultaneously; motor tracks cooler
         if actuator == "cooler":
-            current_act.cooler = state
+            current_act.cooler = bool(state)
+            current_act.motor = bool(state)
             if state:
                 current_act.heater = False
         elif actuator == "heater":
-            current_act.heater = state
+            current_act.heater = bool(state)
             if state:
                 current_act.cooler = False
+                current_act.motor = False
         elif actuator == "fan":
-            current_act.fan = state
+            current_act.fan = bool(state)
         elif actuator == "light":
-            current_act.light = state
+            current_act.light = bool(state)
             if not state:
                 current_act.light_brightness = 0
             elif current_act.light_brightness == 0:
@@ -636,9 +768,42 @@ class TelemetryService:
             current_act.light_brightness = val
             current_act.light = val > 0
 
+        current_act = self._normalize_actuators(current_act)
         session["actuators"] = current_act
+        actuator_snapshot = self._actuators_to_dict(current_act)
 
-        # Queue safe command in device_commands table for hardware node
+        # Keep shed_settings.is_auto_mode in sync so get_shed_overview preserves manual override
+        try:
+            existing_cfg = get_shed_settings(shed_id) or {}
+            save_shed_settings(
+                shed_id=shed_id,
+                is_advanced_mode=bool(existing_cfg.get("is_advanced_mode", session.get("is_advanced_mode", False))),
+                is_auto_mode=False,
+                custom_temp_target=existing_cfg.get("custom_temp_target"),
+                custom_hum_target=existing_cfg.get("custom_hum_target"),
+                custom_air_quality_target=existing_cfg.get("custom_air_quality_target", session.get("air_quality_target", 80.0)),
+                custom_light_lux_target=existing_cfg.get("custom_light_lux_target", session.get("light_lux_target", 25.0)),
+                custom_light_brightness=current_act.light_brightness,
+                updated_by=caller_user or "operator",
+            )
+        except Exception as e:
+            logger.debug("save_shed_settings manual sync error: %s", e)
+
+        # Persist actuator state & manual mode to Cloud Firestore sheds/{shed_id}
+        try:
+            firestore_service.update_shed_actuators(
+                shed_id,
+                {
+                    "actuators": actuator_snapshot,
+                    "is_auto_mode": False,
+                    "temp_target": session.get("temp_target", 26.0),
+                    "humidity_target": session.get("humidity_target", 75.0),
+                },
+            )
+        except Exception as e:
+            logger.debug("Firestore update_shed_actuators error: %s", e)
+
+        # Queue safe command in in-memory store + Firestore device_commands for hardware node
         try:
             create_device_command(
                 device_id=f"esp32_{shed_id}",
@@ -647,8 +812,9 @@ class TelemetryService:
                 command_type="SET_ACTUATOR",
                 command_payload={
                     "actuator": actuator,
-                    "state": state,
+                    "state": bool(state) if actuator != "light_brightness" else (current_act.light_brightness > 0),
                     "value": value,
+                    **actuator_snapshot,
                 }
             )
         except Exception as e:
@@ -682,6 +848,154 @@ class TelemetryService:
             pass
 
         return self.get_shed_overview(shed_id)
+
+    def get_device_actuator_state(self, shed_id: str) -> Dict[str, Any]:
+        """
+        Returns authoritative actuator & target state for ESP32 / USB serial bridge polling.
+        Hydrates from Cloud Firestore if shed is not yet cached in memory, and enforces
+        mutual exclusion safety interlock (heater/cooler) and motor == cooler coupling.
+        """
+        session = self._hydrate_shed_from_firestore(shed_id)
+        current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
+        session["actuators"] = current_act
+        act_dict = self._actuators_to_dict(current_act)
+
+        return {
+            "shed_id": shed_id,
+            "is_auto_mode": bool(session.get("is_auto_mode", True)),
+            **act_dict,
+            "temp_target": float(session.get("temp_target") if session.get("temp_target") is not None else 26.0),
+            "humidity_target": float(session.get("humidity_target") if session.get("humidity_target") is not None else 75.0),
+            "updated_at": session.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+        }
+
+    def report_device_state(self, shed_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Handles applied pin state acknowledgements and optional hardware telemetry sync
+        from an ESP32 node or USB serial bridge.
+        """
+        session = self._hydrate_shed_from_firestore(shed_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        device_id = payload.get("device_id") or f"esp32_{shed_id}"
+
+        try:
+            update_device_heartbeat(device_id, payload.get("sequence_number"))
+        except Exception:
+            pass
+
+        applied = dict(payload.get("applied_state") or {})
+        for k in ("cooler", "motor", "fan", "heater", "light", "light_brightness"):
+            if payload.get(k) is not None:
+                applied[k] = payload[k]
+
+        if applied:
+            current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
+            cooler = current_act.cooler
+            heater = current_act.heater
+            fan = current_act.fan
+            light = current_act.light
+            lb = current_act.light_brightness
+
+            if "cooler" in applied:
+                cooler = bool(applied["cooler"])
+            elif "motor" in applied:
+                cooler = bool(applied["motor"])
+
+            if "heater" in applied:
+                heater = bool(applied["heater"])
+
+            # Mutual exclusion interlock
+            if cooler and heater:
+                if applied.get("heater") is True and applied.get("cooler") is not True:
+                    cooler = False
+                else:
+                    heater = False
+
+            if "fan" in applied:
+                fan = bool(applied["fan"])
+
+            if "light_brightness" in applied and applied["light_brightness"] is not None:
+                lb = max(0, min(100, int(applied["light_brightness"])))
+                light = bool(applied["light"]) if "light" in applied else (lb > 0)
+                if not light:
+                    lb = 0
+            elif "light" in applied:
+                light = bool(applied["light"])
+                if not light:
+                    lb = 0
+                elif lb == 0:
+                    lb = 35
+
+            session["actuators"] = ActuatorStates(
+                cooler=cooler,
+                motor=cooler,
+                fan=fan,
+                heater=heater,
+                light=light,
+                light_brightness=lb,
+            )
+            session["updated_at"] = now_iso
+
+        if payload.get("is_auto_mode") is not None:
+            session["is_auto_mode"] = bool(payload["is_auto_mode"])
+            session["updated_at"] = now_iso
+
+        act_dict = self._actuators_to_dict(session.get("actuators", ActuatorStates()))
+        try:
+            firestore_service.update_shed_actuators(
+                shed_id,
+                {
+                    "actuators": act_dict,
+                    "is_auto_mode": bool(session.get("is_auto_mode", True)),
+                    "hardware_applied_state": act_dict,
+                    "last_device_sync_at": now_iso,
+                    "temp_target": session.get("temp_target", 26.0),
+                    "humidity_target": session.get("humidity_target", 75.0),
+                },
+            )
+        except Exception as e:
+            logger.debug("Firestore report_device_state error: %s", e)
+
+        ack_res = None
+        command_id = payload.get("command_id")
+        if command_id:
+            try:
+                ack_res = acknowledge_device_command(
+                    command_id=command_id,
+                    device_id=device_id,
+                    status=str(payload.get("status") or "APPLIED"),
+                    error_message=payload.get("error_message"),
+                    applied_state=act_dict,
+                )
+            except Exception as e:
+                logger.debug("report_device_state ack error: %s", e)
+
+        if payload.get("temperature") is not None and payload.get("humidity") is not None:
+            try:
+                self.record_reading(
+                    TelemetryPayload(
+                        shed_id=shed_id,
+                        device_id=device_id,
+                        temperature=float(payload["temperature"]),
+                        humidity=float(payload["humidity"]),
+                        air_quality=float(payload["air_quality"]) if payload.get("air_quality") is not None else 88.0,
+                        light_lux=float(payload["light_lux"]) if payload.get("light_lux") is not None else 22.0,
+                        outside_temperature=payload.get("outside_temperature"),
+                        outside_humidity=payload.get("outside_humidity"),
+                        sequence_number=payload.get("sequence_number"),
+                    )
+                )
+            except Exception as e:
+                logger.debug("report_device_state telemetry sync error: %s", e)
+
+        state = self.get_device_actuator_state(shed_id)
+        return {
+            "status": "synced",
+            "device_id": device_id,
+            "command_acknowledged": ack_res is not None,
+            "device_state": state,
+            **state,
+        }
 
     def set_growth_stage(self, shed_id: str, stage: int) -> ShedOverview:
         shed = self._get_or_create_shed(shed_id)
