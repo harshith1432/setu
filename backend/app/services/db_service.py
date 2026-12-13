@@ -943,25 +943,25 @@ def get_all_farmers() -> List[Dict[str, Any]]:
             logger.debug("PostgreSQL get_all_farmers error: %s", e)
 
     # Cloud Firestore Fallback
+    # NOTE: an empty list is a valid, truthful answer (zero farmers registered) and
+    # must be returned as-is -- only a raised exception means this source is actually
+    # unavailable and justifies falling through to the next layer.
     if firestore_service.is_available:
         try:
             f_farmers = firestore_service.get_users_by_role("farmer")
-            if f_farmers:
-                for f in f_farmers:
-                    f["is_active"] = (f.get("is_active") is not False)
-                return f_farmers
+            for f in f_farmers:
+                f["is_active"] = (f.get("is_active") is not False)
+            return f_farmers
         except Exception as e:
             logger.debug("Firestore get_all_farmers fallback error: %s", e)
 
-    # Persistent JSON store fallback
+    # Persistent JSON store fallback (same empty-is-truthful rule as above)
     try:
         fb_users = _load_fallback_users()
-        if fb_users:
-            farmers = [u for u in fb_users.values() if u.get("role") == "farmer"]
-            if farmers:
-                for f in farmers:
-                    f["is_active"] = (f.get("is_active") is not False)
-                return farmers
+        farmers = [u for u in fb_users.values() if u.get("role") == "farmer"]
+        for f in farmers:
+            f["is_active"] = (f.get("is_active") is not False)
+        return farmers
     except Exception as e:
         logger.debug("Fallback users get_all_farmers error: %s", e)
     
