@@ -6,6 +6,7 @@ import '../widgets/live_weather_card.dart';
 import '../widgets/esp32_assignment_badge.dart';
 import 'products_screen.dart';
 import 'orders_screen.dart';
+import 'device_setup_screen.dart';
 
 class HomeScreen extends StatelessWidget {
   final VoidCallback onOpenDetails;
@@ -524,6 +525,23 @@ class HomeScreen extends StatelessWidget {
                   isOnline: shed.deviceOnline,
                   fontSize: 10.5,
                 ),
+                if (shed.assignedDeviceId == null || shed.assignedDeviceId!.trim().isEmpty) ...[
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF8D6E00),
+                        side: const BorderSide(color: Color(0xFFFFD54F)),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      icon: const Icon(Icons.wifi_rounded, size: 16),
+                      label: const Text('Set Up New Device', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DeviceSetupScreen())),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 10),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,

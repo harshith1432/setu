@@ -421,7 +421,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text(
-                    'Bulb Brightness (PWM Dimmer)',
+                    '💡 Bulb — drag to turn on/off & dim',
                     style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                   ),
                   Container(
@@ -453,7 +453,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                 runSpacing: 6,
                 alignment: WrapAlignment.spaceBetween,
                 children: [
-                  _buildPresetSliderBtn('Dark (0%)', 0, provider),
+                  _buildPresetSliderBtn('Off (0%)', 0, provider),
                   _buildPresetSliderBtn('Dim (25%)', 25, provider),
                   _buildPresetSliderBtn('Active (40%)', 40, provider),
                   _buildPresetSliderBtn('Full (100%)', 100, provider),
@@ -585,15 +585,12 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                         () => _handleActuatorTap(context, provider, 'heater', 'Heater'),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _buildRelayBtn(
-                        '💡 Bulb (${actuators.lightBrightness}%)',
-                        actuators.light,
-                        () => _handleActuatorTap(context, provider, 'light', 'Bulb'),
-                      ),
-                    ),
                   ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '💡 Bulb is controlled by the slider above (drag to 0% to turn it off).',
+                  style: TextStyle(fontSize: 10, color: Colors.grey.shade600, fontStyle: FontStyle.italic),
                 ),
                 if (_dispatchStatus != null) ...[
                   const SizedBox(height: 8),
