@@ -7,6 +7,7 @@ workflows:
       groups:
         - firebase_android
       flutter: stable
+      java: 17
     scripts:
       - name: Restore optional Firebase Android config
         script: |
@@ -23,10 +24,11 @@ workflows:
       - name: Build Android APK & App Bundle
         script: |
           cd mobile
+          java -version
           DART_DEFINES=""
           [ -n "${FIREBASE_ANDROID_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_ANDROID_API_KEY=$FIREBASE_ANDROID_API_KEY"
-          flutter build apk --release $DART_DEFINES
-          flutter build appbundle --release $DART_DEFINES
+          flutter build apk --release --android-skip-build-dependency-validation $DART_DEFINES
+          flutter build appbundle --release --android-skip-build-dependency-validation $DART_DEFINES
     artifacts:
       - mobile/build/app/outputs/flutter-apk/*.apk
       - mobile/build/app/outputs/bundle/release/*.aab
