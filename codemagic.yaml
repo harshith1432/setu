@@ -3,11 +3,16 @@ workflows:
     name: Setu Android APK & AAB
     max_build_duration: 60
     instance_type: linux_x2
+    environment:
+      groups:
+        - firebase_android
+      flutter: stable
     scripts:
       - name: Restore optional Firebase Android config
         script: |
           if [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
-            echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > mobile/android/app/google-services.json
+            printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '\r\n ' | (base64 --decode 2>/dev/null || base64 -D) > mobile/android/app/google-services.json
+            echo "Restored google-services.json for Android build"
           fi
       - name: Get packages, analyze & test
         script: |
@@ -74,14 +79,17 @@ workflows:
             PLIST_API_KEY=$(/usr/libexec/PlistBuddy -c "Print :API_KEY" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             PLIST_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :GOOGLE_APP_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             PLIST_CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_SERVER_CID=$(/usr/libexec/PlistBuddy -c "Print :SERVER_CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             FIREBASE_IOS_API_KEY="${FIREBASE_IOS_API_KEY:-$PLIST_API_KEY}"
             FIREBASE_IOS_APP_ID="${FIREBASE_IOS_APP_ID:-$PLIST_APP_ID}"
             FIREBASE_IOS_CLIENT_ID="${FIREBASE_IOS_CLIENT_ID:-$PLIST_CLIENT_ID}"
+            FIREBASE_IOS_SERVER_CLIENT_ID="${FIREBASE_IOS_SERVER_CLIENT_ID:-$PLIST_SERVER_CID}"
           fi
           DART_DEFINES=""
           [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
           [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
           [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_CLIENT_ID=$FIREBASE_IOS_CLIENT_ID"
+          [ -n "${FIREBASE_IOS_SERVER_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_SERVER_CLIENT_ID=$FIREBASE_IOS_SERVER_CLIENT_ID"
           flutter build ios --release --no-codesign $DART_DEFINES
           mkdir -p build/ios/ipa/Payload
           cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
@@ -145,14 +153,17 @@ workflows:
             PLIST_API_KEY=$(/usr/libexec/PlistBuddy -c "Print :API_KEY" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             PLIST_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :GOOGLE_APP_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             PLIST_CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
+            PLIST_SERVER_CID=$(/usr/libexec/PlistBuddy -c "Print :SERVER_CLIENT_ID" ios/Runner/GoogleService-Info.plist 2>/dev/null || true)
             FIREBASE_IOS_API_KEY="${FIREBASE_IOS_API_KEY:-$PLIST_API_KEY}"
             FIREBASE_IOS_APP_ID="${FIREBASE_IOS_APP_ID:-$PLIST_APP_ID}"
             FIREBASE_IOS_CLIENT_ID="${FIREBASE_IOS_CLIENT_ID:-$PLIST_CLIENT_ID}"
+            FIREBASE_IOS_SERVER_CLIENT_ID="${FIREBASE_IOS_SERVER_CLIENT_ID:-$PLIST_SERVER_CID}"
           fi
           DART_DEFINES=""
           [ -n "${FIREBASE_IOS_API_KEY:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_API_KEY=$FIREBASE_IOS_API_KEY"
           [ -n "${FIREBASE_IOS_APP_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_APP_ID=$FIREBASE_IOS_APP_ID"
           [ -n "${FIREBASE_IOS_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_CLIENT_ID=$FIREBASE_IOS_CLIENT_ID"
+          [ -n "${FIREBASE_IOS_SERVER_CLIENT_ID:-}" ] && DART_DEFINES="$DART_DEFINES --dart-define=FIREBASE_IOS_SERVER_CLIENT_ID=$FIREBASE_IOS_SERVER_CLIENT_ID"
           flutter build ipa --release --export-options-plist=/Users/builder/export_options.plist $DART_DEFINES
     artifacts:
       - mobile/build/ios/ipa/*.ipa

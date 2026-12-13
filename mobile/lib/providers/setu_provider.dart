@@ -16,16 +16,17 @@ import '../services/location_weather_service.dart';
 
 class SetuProvider with ChangeNotifier {
   static const _secureStorage = FlutterSecureStorage();
+  // Web Client ID (client_type 3) from Firebase project setu-a767c (97434241991)
   static const String _googleServerClientId =
-      '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com';
+      '97434241991-c1o7qdhpfe4l31roc2kpik5nvpes42gm.apps.googleusercontent.com';
   static const String _iosGoogleClientId =
       String.fromEnvironment('FIREBASE_IOS_CLIENT_ID');
   static const String _iosGoogleServerClientId =
       String.fromEnvironment('FIREBASE_IOS_SERVER_CLIENT_ID');
 
-  /// Avoids passing a cross-project serverClientId on iOS, which causes
-  /// `org.openid.appauth.oauth_token` `invalid_audience` when Firebase uses a
-  /// different GCP project number than `_googleServerClientId`.
+  /// Resolves the OAuth Web `serverClientId` safely on iOS and Android/Web.
+  /// Only returns a `serverClientId` whose GCP project number matches
+  /// `iosClientId` on iOS to prevent cross-project `invalid_audience` errors.
   @visibleForTesting
   static String? resolveGoogleServerClientId({
     required bool isWeb,
@@ -35,12 +36,15 @@ class SetuProvider with ChangeNotifier {
     String defaultServerClientId = _googleServerClientId,
   }) {
     if (!isWeb && platform == TargetPlatform.iOS) {
-      if (iosServerClientId.isEmpty) return null;
+      final candidate = iosServerClientId.isNotEmpty
+          ? iosServerClientId
+          : defaultServerClientId;
+      if (candidate.isEmpty) return null;
       if (iosClientId.isNotEmpty &&
-          iosClientId.split('-').first != iosServerClientId.split('-').first) {
+          iosClientId.split('-').first != candidate.split('-').first) {
         return null;
       }
-      return iosServerClientId;
+      return candidate;
     }
     return defaultServerClientId;
   }

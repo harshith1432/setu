@@ -122,20 +122,20 @@ void main() {
     });
 
     test('resolveGoogleServerClientId prevents cross-project invalid_audience on iOS', () {
-      const iosCid = '97434241991-iosclientid.apps.googleusercontent.com';
+      const iosCid = '97434241991-uld3kfma2v7fgblgb95s42tvlfc25io8.apps.googleusercontent.com';
       const legacyWebCid = '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com';
-      const sameProjectWebCid = '97434241991-webclientid.apps.googleusercontent.com';
+      const sameProjectWebCid = '97434241991-c1o7qdhpfe4l31roc2kpik5nvpes42gm.apps.googleusercontent.com';
 
-      // Default iOS build without an explicit same-project serverClientId omits serverClientId
+      // Default iOS build uses the matching same-project Firebase Web Client ID
       expect(
         SetuProvider.resolveGoogleServerClientId(
           isWeb: false,
           platform: TargetPlatform.iOS,
           iosClientId: iosCid,
           iosServerClientId: '',
-          defaultServerClientId: legacyWebCid,
+          defaultServerClientId: sameProjectWebCid,
         ),
-        isNull,
+        sameProjectWebCid,
       );
 
       // Mismatched project serverClientId is rejected on iOS
@@ -145,21 +145,21 @@ void main() {
           platform: TargetPlatform.iOS,
           iosClientId: iosCid,
           iosServerClientId: legacyWebCid,
-          defaultServerClientId: legacyWebCid,
+          defaultServerClientId: sameProjectWebCid,
         ),
         isNull,
       );
 
-      // Same-project serverClientId is allowed on iOS
+      // Default fallback with mismatched iOS project is also rejected
       expect(
         SetuProvider.resolveGoogleServerClientId(
           isWeb: false,
           platform: TargetPlatform.iOS,
-          iosClientId: iosCid,
-          iosServerClientId: sameProjectWebCid,
-          defaultServerClientId: legacyWebCid,
+          iosClientId: '111111111-other.apps.googleusercontent.com',
+          iosServerClientId: '',
+          defaultServerClientId: sameProjectWebCid,
         ),
-        sameProjectWebCid,
+        isNull,
       );
 
       // Android/Web preserve default serverClientId
@@ -167,9 +167,9 @@ void main() {
         SetuProvider.resolveGoogleServerClientId(
           isWeb: false,
           platform: TargetPlatform.android,
-          defaultServerClientId: legacyWebCid,
+          defaultServerClientId: sameProjectWebCid,
         ),
-        legacyWebCid,
+        sameProjectWebCid,
       );
     });
 
