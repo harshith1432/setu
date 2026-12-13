@@ -11,7 +11,7 @@ if (file("google-services.json").exists()) {
 android {
     namespace = "com.example.setu"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = "25.1.8937393"
+    ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
