@@ -20,6 +20,30 @@ class SetuProvider with ChangeNotifier {
       '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com';
   static const String _iosGoogleClientId =
       String.fromEnvironment('FIREBASE_IOS_CLIENT_ID');
+  static const String _iosGoogleServerClientId =
+      String.fromEnvironment('FIREBASE_IOS_SERVER_CLIENT_ID');
+
+  /// Avoids passing a cross-project serverClientId on iOS, which causes
+  /// `org.openid.appauth.oauth_token` `invalid_audience` when Firebase uses a
+  /// different GCP project number than `_googleServerClientId`.
+  @visibleForTesting
+  static String? resolveGoogleServerClientId({
+    required bool isWeb,
+    required TargetPlatform platform,
+    String iosClientId = _iosGoogleClientId,
+    String iosServerClientId = _iosGoogleServerClientId,
+    String defaultServerClientId = _googleServerClientId,
+  }) {
+    if (!isWeb && platform == TargetPlatform.iOS) {
+      if (iosServerClientId.isEmpty) return null;
+      if (iosClientId.isNotEmpty &&
+          iosClientId.split('-').first != iosServerClientId.split('-').first) {
+        return null;
+      }
+      return iosServerClientId;
+    }
+    return defaultServerClientId;
+  }
 
   final ApiService _apiService = ApiService();
   ApiService get apiService => _apiService;
@@ -36,7 +60,10 @@ class SetuProvider with ChangeNotifier {
               _iosGoogleClientId.isNotEmpty)
           ? _iosGoogleClientId
           : null,
-      serverClientId: _googleServerClientId,
+      serverClientId: resolveGoogleServerClientId(
+        isWeb: kIsWeb,
+        platform: defaultTargetPlatform,
+      ),
       scopes: const ['email', 'profile'],
     );
     return _googleSignInInstance!;

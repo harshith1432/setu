@@ -121,6 +121,58 @@ void main() {
       expect(iosOptions.messagingSenderId, '97434241991');
     });
 
+    test('resolveGoogleServerClientId prevents cross-project invalid_audience on iOS', () {
+      const iosCid = '97434241991-iosclientid.apps.googleusercontent.com';
+      const legacyWebCid = '756971197809-hfqm5rqdk06j19oijgn38d1qtdo2mtb6.apps.googleusercontent.com';
+      const sameProjectWebCid = '97434241991-webclientid.apps.googleusercontent.com';
+
+      // Default iOS build without an explicit same-project serverClientId omits serverClientId
+      expect(
+        SetuProvider.resolveGoogleServerClientId(
+          isWeb: false,
+          platform: TargetPlatform.iOS,
+          iosClientId: iosCid,
+          iosServerClientId: '',
+          defaultServerClientId: legacyWebCid,
+        ),
+        isNull,
+      );
+
+      // Mismatched project serverClientId is rejected on iOS
+      expect(
+        SetuProvider.resolveGoogleServerClientId(
+          isWeb: false,
+          platform: TargetPlatform.iOS,
+          iosClientId: iosCid,
+          iosServerClientId: legacyWebCid,
+          defaultServerClientId: legacyWebCid,
+        ),
+        isNull,
+      );
+
+      // Same-project serverClientId is allowed on iOS
+      expect(
+        SetuProvider.resolveGoogleServerClientId(
+          isWeb: false,
+          platform: TargetPlatform.iOS,
+          iosClientId: iosCid,
+          iosServerClientId: sameProjectWebCid,
+          defaultServerClientId: legacyWebCid,
+        ),
+        sameProjectWebCid,
+      );
+
+      // Android/Web preserve default serverClientId
+      expect(
+        SetuProvider.resolveGoogleServerClientId(
+          isWeb: false,
+          platform: TargetPlatform.android,
+          defaultServerClientId: legacyWebCid,
+        ),
+        legacyWebCid,
+      );
+    });
+
     test('ShedData parses and preserves assignedDeviceId, deviceOnline, and assignmentStatus', () {
       final assigned = ShedData.fromJson({
         'shed_id': 'shed_04',
