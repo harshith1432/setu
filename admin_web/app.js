@@ -3154,66 +3154,10 @@ async function loadFarmers() {
   tbody.innerHTML = '<tr><td colspan="11" style="text-align: center; padding: 24px;">Loading farmers from database...</td></tr>';
 
   try {
-    let [farmers] = await Promise.all([
+    const [farmers] = await Promise.all([
       fetchFarmersListData(),
       fetchDevicesListData()
     ]);
-
-    if (!farmers || farmers.length === 0) {
-      farmers = [
-        {
-          id: 'farmer_01',
-          username: 'ramesh_gowda',
-          full_name: 'Ramesh Gowda',
-          phone: '+91 94481 23456',
-          whatsapp_number: '+91 94481 23456',
-          official_email: 'ramesh.gowda@mandya.silks.in',
-          farm_name: 'Shed 01 - Mandya Cluster',
-          region: 'Mandya District',
-          shed_id: 'shed_01',
-          batch_id: 'SERI-2026-B1',
-          dfl_capacity: '250 DFL',
-          breed: 'Double Hybrid (FC1 x FC2)',
-          current_stage: 3,
-          is_active: true,
-          created_at: '2026-01-15T08:30:00Z'
-        },
-        {
-          id: 'farmer_02',
-          username: 'suresh_kumar',
-          full_name: 'Suresh Kumar',
-          phone: '+91 94482 34567',
-          whatsapp_number: '+91 94482 34567',
-          official_email: 'suresh.silk@ramanagara.ag',
-          farm_name: 'Shed 02 - Ramanagara Hub',
-          region: 'Ramanagara Silk District',
-          shed_id: 'shed_02',
-          batch_id: 'SERI-2026-B2',
-          dfl_capacity: '300 DFL',
-          breed: 'CSR2 x CSR4',
-          current_stage: 4,
-          is_active: true,
-          created_at: '2026-01-20T09:15:00Z'
-        },
-        {
-          id: 'farmer_03',
-          username: 'anitha_devi',
-          full_name: 'Anitha Devi',
-          phone: '+91 94483 45678',
-          whatsapp_number: '+91 94483 45678',
-          official_email: 'anitha.devi@kolar.silks.org',
-          farm_name: 'Shed 03 - Kolar Silks',
-          region: 'Kolar District',
-          shed_id: 'shed_03',
-          batch_id: 'SERI-2026-B3',
-          dfl_capacity: '200 DFL',
-          breed: 'Double Hybrid (FC1 x FC2)',
-          current_stage: 2,
-          is_active: true,
-          created_at: '2026-02-01T10:00:00Z'
-        }
-      ];
-    }
 
     allFarmersData = (farmers || []).map(f => {
       const matchedDevices = getDevicesByFarmerOrShed(f);
@@ -3287,17 +3231,11 @@ function renderFarmersPage() {
     const devOnline = primaryDev ? Boolean(primaryDev.is_active || primaryDev.status === 'ONLINE') : Boolean(f.device_online);
     const escFarmerId = escapeHtml(f.id);
     const esp32CellHtml = devId
-      ? `<div style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start;">
-           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-             <span class="badge badge-info" style="font-family: var(--font-mono); font-size: 0.72rem;">${escapeHtml(devId)}</span>
-             <span class="badge ${devOnline ? 'badge-success' : 'badge-neutral'}" style="font-size: 0.68rem;">${devOnline ? 'ONLINE' : 'OFFLINE'}</span>
-           </div>
-           <button type="button" class="btn btn-outline btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignEsp32Modal('${escFarmerId}')">Manage / Change</button>
+      ? `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+           <span class="badge badge-info" style="font-family: var(--font-mono); font-size: 0.72rem;">${escapeHtml(devId)}</span>
+           <span class="badge ${devOnline ? 'badge-success' : 'badge-neutral'}" style="font-size: 0.68rem;">${devOnline ? 'ONLINE' : 'OFFLINE'}</span>
          </div>`
-      : `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-           <span class="badge badge-neutral">Unassigned</span>
-           <button type="button" class="btn btn-primary btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignEsp32Modal('${escFarmerId}')">Assign ESP32</button>
-         </div>`;
+      : `<span class="badge badge-neutral">Unassigned</span>`;
 
     return `
     <tr data-id="${escFarmerId}">
@@ -11001,13 +10939,8 @@ async function openScheduleInstallModal() {
     console.warn('Could not load dynamic farmers for install modal:', e);
   }
 
-  // Fallback farmers from DOM or common clusters if none returned
   if (!farmerOptions.includes('data-shed')) {
-    farmerOptions += `
-      <option value="usr_farmer_01" data-shed="shed_01" data-name="Ramesh Gowda" data-farm="Shed 01 - Mandya Cluster" data-region="Mandya District">Ramesh Gowda &mdash; Shed 01 - Mandya Cluster (shed_01)</option>
-      <option value="usr_farmer_02" data-shed="shed_02" data-name="Suresh Kumar" data-farm="Shed 02 - Ramanagara Hub" data-region="Ramanagara Silk District">Suresh Kumar &mdash; Shed 02 - Ramanagara Hub (shed_02)</option>
-      <option value="usr_farmer_03" data-shed="shed_03" data-name="Anitha Devi" data-farm="Shed 03 - Kolar Silks" data-region="Kolar District">Anitha Devi &mdash; Shed 03 - Kolar Silks (shed_03)</option>
-    `;
+    farmerOptions = '<option value="" disabled selected>No enrolled farmers yet</option>';
   }
 
   let techOptions = '<option value="">🤖 Auto-Assign Optimal Regional Technician (Smart Dispatch)</option>';
@@ -11753,10 +11686,22 @@ async function loadDevices() {
           <td><span class="badge ${isOnline ? 'badge-success' : 'badge-neutral'}">${escapeHtml(statusText)}</span></td>
           <td style="font-size: 0.78rem;">${escapeHtml(lastSeen)}</td>
           <td>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <button type="button" class="btn btn-primary btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openAssignDeviceToFarmerModal('${escDevId}')">Assign Farmer</button>
-              <button type="button" class="btn btn-outline btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="rebootDevice('${escDevId}')">Reboot</button>
-              ${isAssigned ? `<button type="button" class="btn btn-danger btn-xs" style="padding: 3px 8px; font-size: 0.72rem;" onclick="unassignDeviceFromFarmer('${escDevId}')">Unassign</button>` : ''}
+            <div class="row-action-dropdown">
+              <button type="button" class="action-dots-trigger" onclick="toggleRowActionMenu(event, 'device-${escDevId}')" title="Actions" aria-label="Device Actions">
+                <i data-lucide="more-vertical"></i>
+              </button>
+              <div class="row-action-menu hidden" id="row-action-menu-device-${escDevId}">
+                <button type="button" class="row-action-item" onclick="openAssignDeviceToFarmerModal('${escDevId}'); closeAllRowActionMenus();">
+                  <i data-lucide="user-plus"></i> <span>${isAssigned ? 'Reassign Farmer' : 'Assign Farmer'}</span>
+                </button>
+                <button type="button" class="row-action-item" onclick="rebootDevice('${escDevId}'); closeAllRowActionMenus();">
+                  <i data-lucide="refresh-cw"></i> <span>Reboot Device</span>
+                </button>
+                ${isAssigned ? `<div class="row-action-divider"></div>
+                <button type="button" class="row-action-item danger-item" onclick="unassignDeviceFromFarmer('${escDevId}'); closeAllRowActionMenus();">
+                  <i data-lucide="unlink"></i> <span>Unassign Device</span>
+                </button>` : ''}
+              </div>
             </div>
           </td>
         </tr>
@@ -12920,13 +12865,18 @@ function renderShedsFleetTable(sheds) {
           </span>
         </td>
         <td>
-          <div style="display: flex; gap: 6px;">
-            <button class="btn btn-outline btn-xs" onclick="selectAndMonitorShed('${escapeHtml(s.shed_id)}')" title="View Live Telemetry">
-              <i data-lucide="activity"></i> Monitor
+          <div class="row-action-dropdown">
+            <button type="button" class="action-dots-trigger" onclick="toggleRowActionMenu(event, 'shed-${escapeHtml(s.shed_id)}')" title="Actions" aria-label="Shed Actions">
+              <i data-lucide="more-vertical"></i>
             </button>
-            <button class="btn btn-skin btn-xs" onclick="promptSwitchShedStage('${escapeHtml(s.shed_id)}')" title="Switch Growth Stage">
-              <i data-lucide="git-commit"></i> Stage
-            </button>
+            <div class="row-action-menu hidden" id="row-action-menu-shed-${escapeHtml(s.shed_id)}">
+              <button type="button" class="row-action-item" onclick="selectAndMonitorShed('${escapeHtml(s.shed_id)}'); closeAllRowActionMenus();">
+                <i data-lucide="activity"></i> <span>View Live Telemetry</span>
+              </button>
+              <button type="button" class="row-action-item" onclick="promptSwitchShedStage('${escapeHtml(s.shed_id)}'); closeAllRowActionMenus();">
+                <i data-lucide="git-commit"></i> <span>Switch Growth Stage</span>
+              </button>
+            </div>
           </div>
         </td>
       </tr>
