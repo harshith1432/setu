@@ -23,8 +23,7 @@ Production firmware for the **ESP32 DevKit v1 (CP2102 USB-to-UART)** controlling
 | `cooler` (`❄️ Cooler`) | **GPIO 26** (`PIN_COOLER`) + **GPIO 19** (`PIN_COOLER_MOTOR`) | Digital Relay Output | **Coupled:** Turning `cooler` ON or OFF drives **both** GPIO 26 (cooler) and GPIO 19 (cooler pump/motor) simultaneously. |
 | `fan` (`🌀 Fan`) | **GPIO 27** (`PIN_FAN`) | Digital Relay Output | Exhaust / ventilation fan relay. |
 | `heater` (`🔥 Heater`) | **GPIO 25** (`PIN_HEATER`) | Digital Relay Output | **Interlocked** against `cooler` + `cooler_motor`. |
-| `light` (`💡 Bulb`) | **GPIO 32** (`PIN_LIGHT_RELAY`) | Digital Relay Output | Clean ON/OFF relay control (prevents mechanical relay chatter). |
-| `light_brightness` (`0–100%`) | **GPIO 33** (`PIN_LIGHT_PWM`) | LEDC PWM (`5 kHz`, 8-bit `0–255`) | Dimmable LED / logic-level MOSFET dimmer driver (`0%` = `0`, `100%` = `255`). |
+| `light` + `light_brightness` (`💡 Bulb`, `0–100%`) | **GPIO 33** (`PIN_LIGHT_PWM`) | LEDC PWM (`5 kHz`, 8-bit `0–255`) | Single pin for both on/off and dimming — `0%` duty IS off, no separate relay pin. Dimmable LED / logic-level MOSFET dimmer driver (`0%` = `0`, `100%` = `255`). GPIO32 (formerly a dedicated ON/OFF relay) is now free for other use. |
 
 ### Sensors (Optional — Safe Fallback When Unwired)
 
@@ -131,9 +130,10 @@ Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
 ## 5. Channel 2: Direct Wi-Fi Cloud WebSocket Push (Zero Polling)
 
 ### Step A — Provision Wi-Fi (Choose Any 1 Method)
-1. **Phone SoftAP Portal (No USB Cable Needed):**
+1. **Phone SoftAP Portal (No USB Cable Needed, Opens Automatically):**
    - When Wi-Fi is unconfigured (or stays disconnected for `30 s`), the ESP32 starts a setup Wi-Fi network named **`Setu-ESP32-Setup`**.
-   - Connect from your phone/laptop and open **`http://192.168.4.1`**.
+   - Connect from your phone — a built-in **captive-portal DNS server** (wildcard `DNSServer` on port `53`, resolving every hostname to `192.168.4.1`) makes the phone's own "no internet, sign in?" check hit the ESP32, so Android/iOS/Windows automatically pop the setup page open, the same way airport/cafe Wi-Fi works. No manual browser/IP entry needed.
+   - If your phone doesn't auto-prompt, open **`http://192.168.4.1`** manually as a fallback.
    - Enter your **Wi-Fi SSID**, **Wi-Fi Password**, and optional **Backend URL** (defaults to `https://setu-8vh9.onrender.com`), then tap **Save & Connect**.
 2. **USB Serial CLI:** Run `SET_WIFI <ssid> <password>` (and optionally `SET_API <url>`, `SET_KEY <key>`).
 3. **Compile-Time Local Override:** Copy `include/secrets.h.example` to gitignored `include/secrets.h` before flashing.

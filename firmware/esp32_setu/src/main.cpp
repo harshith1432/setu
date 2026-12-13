@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <WebSocketsClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
@@ -79,6 +80,27 @@ static SensorReading g_sensors;
 
 static WebSocketsClient g_ws;
 static WebServer g_webServer(80);
+static DNSServer g_dnsServer;
+
+// Captive-portal DNS: every hostname a phone's OS probes while on the setup
+// hotspot resolves to this ESP32, so the OS's own "no internet, sign in?"
+// check hits handleApNotFound() below and the setup page pops up on its own.
+constexpr uint8_t DNS_PORT = 53;
+
+// Background Wi-Fi scan cache, populated asynchronously while the setup
+// portal is open so the phone's SSID dropdown can populate instantly.
+constexpr uint8_t MAX_SCAN_RESULTS = 15;
+constexpr uint32_t SCAN_RESCAN_INTERVAL_MS = 10000;
+struct WifiScanEntry {
+    String ssid;
+    int32_t rssi = -127;
+    bool secure = true;
+};
+static WifiScanEntry g_scanResults[MAX_SCAN_RESULTS];
+static uint8_t g_scanResultCount = 0;
+static bool g_scanInProgress = false;
+static uint32_t g_lastScanTriggerMs = 0;
+static bool g_forceRescanRequested = false;
 
 static DHT g_dht(PIN_DHT22, DHT22);
 static Adafruit_SHT31 g_sht31 = Adafruit_SHT31();
@@ -288,11 +310,10 @@ void writePhysicalOutputs(const ActuatorState& st) {
     digitalWrite(PIN_COOLER, coolerLvl);
     digitalWrite(PIN_COOLER_MOTOR, coolerLvl);
     digitalWrite(PIN_FAN, relayLevel(st.fan));
-    digitalWrite(PIN_LIGHT_RELAY, relayLevel(st.light));
 
-    const uint8_t duty = st.light
-        ? static_cast<uint8_t>((constrain(st.lightBrightness, 0, 100) * 255 + 50) / 100)
-        : 0;
+    // Single-pin bulb control: brightness IS the on/off state. 0% == fully
+    // off, no separate relay pin needed (there used to be one on PIN_LIGHT_RELAY).
+    const uint8_t duty = static_cast<uint8_t>((constrain(st.lightBrightness, 0, 100) * 255 + 50) / 100);
     writeLightPwmDuty(duty);
 }
 
@@ -302,8 +323,7 @@ void initHardwarePins() {
         PIN_HEATER,
         PIN_COOLER,
         PIN_COOLER_MOTOR,
-        PIN_FAN,
-        PIN_LIGHT_RELAY
+        PIN_FAN
     };
     for (uint8_t pin : relayPins) {
         digitalWrite(pin, offLvl);
@@ -722,13 +742,13 @@ void emitSerialTelemetry() {
 void printHelp() {
     Serial.println(F("# === Setu ESP32 Hardware Controller (115200 baud) ==="));
     Serial.printf("# Device ID: %s | MAC: %s\n", buildDeviceId().c_str(), g_hardwareMac.c_str());
-    Serial.println(F("# Outputs: Cooler=GPIO26 + Motor=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightRelay=GPIO32 | LightPWM=GPIO33"));
+    Serial.println(F("# Outputs: Cooler=GPIO26 + Motor=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightPWM=GPIO33 (single-pin, 0%=off)"));
     Serial.println(F("# Sensors: DHT22=GPIO4 | I2C(SHT31/BH1750)=SDA21/SCL22 | MQ135=GPIO34 | LDR=GPIO35 | LED=GPIO2"));
     Serial.println(F("# Human Commands:"));
     Serial.println(F("#   COOLER ON | COOLER OFF        (Controls GPIO 26 + GPIO 19 together; turns Heater OFF)"));
     Serial.println(F("#   FAN ON | FAN OFF              (Controls GPIO 27)"));
     Serial.println(F("#   HEATER ON | HEATER OFF        (Controls GPIO 25; turns Cooler + Motor OFF)"));
-    Serial.println(F("#   LIGHT ON | LIGHT OFF          (Controls GPIO 32 relay + GPIO 33 PWM)"));
+    Serial.println(F("#   LIGHT ON | LIGHT OFF          (Controls GPIO 33 PWM; 0% duty = off)"));
     Serial.println(F("#   LIGHT <0-100>                 (Sets bulb PWM brightness 0..100%)"));
     Serial.println(F("#   ALL OFF                       (Forces all actuators OFF)"));
     Serial.println(F("#   TEST                          (Sequential safe relay self-test)"));
@@ -763,7 +783,7 @@ void printStatus() {
         g_cfg.apiBase.length() > 0 ? g_cfg.apiBase.c_str() : "-"
     );
     Serial.printf(
-        "# RELAYS | cooler=%d (GPIO26+19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d (GPIO32) pwm=%d%% (GPIO33)\n",
+        "# RELAYS | cooler=%d (GPIO26+19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d pwm=%d%% (GPIO33, single-pin)\n",
         g_actuators.cooler ? 1 : 0,
         g_actuators.fan ? 1 : 0,
         g_actuators.heater ? 1 : 0,
@@ -817,10 +837,10 @@ void updateSelfTest() {
     } else if (g_testStep == 4) {
         setSingleActuator("heater", false, 0, false, "self_test");
         setSingleActuator("light", true, 25, true, "self_test");
-        Serial.println(F("# [TEST] Step 4/5: HEATER OFF, LIGHT ON 25% PWM (GPIO 32 + GPIO 33)"));
+        Serial.println(F("# [TEST] Step 4/5: HEATER OFF, LIGHT ON 25% PWM (GPIO 33)"));
     } else if (g_testStep == 5) {
         setSingleActuator("light", true, 100, true, "self_test");
-        Serial.println(F("# [TEST] Step 5/5: LIGHT ON 100% PWM (GPIO 32 + GPIO 33)"));
+        Serial.println(F("# [TEST] Step 5/5: LIGHT ON 100% PWM (GPIO 33)"));
     } else {
         ActuatorState offState;
         applyActuatorState(offState, "self_test");
@@ -969,6 +989,13 @@ void handleTextCommand(const String& rawLine) {
         printStatus();
     } else if (upper == "TEST") {
         startSelfTest();
+    } else if (upper == "SCAN_DUMP") {
+        Serial.printf("# [SCAN_DUMP] g_scanResultCount=%d g_scanInProgress=%d g_apActive=%d\n",
+                      g_scanResultCount, g_scanInProgress ? 1 : 0, g_apActive ? 1 : 0);
+        for (uint8_t i = 0; i < g_scanResultCount; ++i) {
+            Serial.printf("# [SCAN_DUMP]   [%d] '%s' rssi=%ld secure=%d\n",
+                          i, g_scanResults[i].ssid.c_str(), g_scanResults[i].rssi, g_scanResults[i].secure ? 1 : 0);
+        }
     } else if (upper == "HELP" || upper == "?") {
         printHelp();
     } else if (upper == "ACTIVE_LOW 1" || upper == "ACTIVE_LOW 0") {
@@ -1087,12 +1114,179 @@ void pollSerialCommands() {
 }
 
 // ============================================================================
+// Background Wi-Fi Scan (feeds the setup portal's network dropdown)
+// ============================================================================
+
+// Dedupes by SSID (keeping the strongest RSSI), sorts by signal strength, and
+// stores into g_scanResults / g_scanResultCount. Shared by both the blocking
+// pre-AP scan and the best-effort background async scan.
+void storeScanResults(int16_t n) {
+    uint8_t count = 0;
+    for (int16_t i = 0; i < n && count < MAX_SCAN_RESULTS; ++i) {
+        String ssid = WiFi.SSID(i);
+        if (ssid.length() == 0) {
+            continue;
+        }
+        const int32_t rssi = WiFi.RSSI(i);
+        const bool secure = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+
+        bool isDuplicate = false;
+        for (uint8_t j = 0; j < count; ++j) {
+            if (g_scanResults[j].ssid == ssid) {
+                isDuplicate = true;
+                if (rssi > g_scanResults[j].rssi) {
+                    g_scanResults[j].rssi = rssi;
+                    g_scanResults[j].secure = secure;
+                }
+                break;
+            }
+        }
+        if (!isDuplicate) {
+            g_scanResults[count].ssid = ssid;
+            g_scanResults[count].rssi = rssi;
+            g_scanResults[count].secure = secure;
+            count++;
+        }
+    }
+
+    // Simple insertion sort by signal strength (count is always small).
+    for (uint8_t i = 1; i < count; ++i) {
+        WifiScanEntry key = g_scanResults[i];
+        int16_t j = static_cast<int16_t>(i) - 1;
+        while (j >= 0 && g_scanResults[j].rssi < key.rssi) {
+            g_scanResults[j + 1] = g_scanResults[j];
+            j--;
+        }
+        g_scanResults[j + 1] = key;
+    }
+
+    g_scanResultCount = count;
+    WiFi.scanDelete();
+    Serial.printf("# [SCAN] Stored %d networks after de-dup (raw n=%d)\n", count, n);
+    for (uint8_t i = 0; i < count; ++i) {
+        Serial.printf("# [SCAN]   - '%s' rssi=%ld secure=%d\n",
+                      g_scanResults[i].ssid.c_str(), g_scanResults[i].rssi, g_scanResults[i].secure ? 1 : 0);
+    }
+}
+
+// ESP32 cannot reliably scan for nearby networks while its SoftAP already has
+// a client associated (the phone on the setup hotspot) -- esp-idf rejects the
+// scan outright (WIFI_SCAN_FAILED) because it would have to leave the AP's
+// fixed channel. So this runs a one-shot BLOCKING scan in plain Wi-Fi mode
+// BEFORE the AP (and therefore before any client) exists, guaranteeing a
+// populated dropdown the moment someone joins the hotspot.
+void performPreApBlockingScan() {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true, true);
+    delay(100);
+    const int16_t n = WiFi.scanNetworks(false /*blocking*/, false /*show_hidden*/);
+    Serial.printf("# [SCAN] Pre-AP blocking scan result=%d\n", n);
+    if (n > 0) {
+        storeScanResults(n);
+    } else {
+        WiFi.scanDelete();
+    }
+    g_lastScanTriggerMs = millis();
+}
+
+// User tapped "Rescan" while the portal is open (a phone is connected to the
+// SoftAP). A normal scan would fail outright (see performPreApBlockingScan),
+// so this briefly drops the hotspot, does a real blocking scan with nothing
+// connected, then brings the hotspot straight back up. The connected phone
+// will see a few seconds of disconnection and should auto-rejoin on its own.
+void performForcedApBlipScan() {
+    Serial.println(F("# [SCAN] Forced rescan requested -> briefly dropping AP to scan"));
+    WiFi.softAPdisconnect(false);
+    delay(150);
+    WiFi.mode(WIFI_STA);
+    delay(100);
+    const int16_t n = WiFi.scanNetworks(false /*blocking*/, false /*show_hidden*/);
+    Serial.printf("# [SCAN] Forced rescan result=%d\n", n);
+    if (n > 0) {
+        storeScanResults(n);
+    } else {
+        WiFi.scanDelete();
+    }
+
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(SOFTAP_SSID);
+    delay(50);
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+    g_lastScanTriggerMs = millis();
+    Serial.println(F("# [SCAN] Hotspot restored after forced rescan."));
+}
+
+void triggerBackgroundScan() {
+    if (g_scanInProgress) {
+        return;
+    }
+    WiFi.scanDelete();
+    const int16_t startRes = WiFi.scanNetworks(true /*async*/, false /*show_hidden*/);
+    g_scanInProgress = true;
+    g_lastScanTriggerMs = millis();
+    Serial.printf("# [SCAN] Triggered background scan (start_result=%d)\n", startRes);
+}
+
+void pollWifiScan() {
+    if (!g_scanInProgress) {
+        if (millis() - g_lastScanTriggerMs >= SCAN_RESCAN_INTERVAL_MS) {
+            triggerBackgroundScan();
+        }
+        return;
+    }
+
+    const int16_t n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) {
+        return;
+    }
+    if (n == WIFI_SCAN_FAILED) {
+        // Expected whenever a phone is actively connected to the SoftAP (see
+        // performPreApBlockingScan() above) -- silently keep the last good
+        // results instead of clearing the dropdown.
+        g_scanInProgress = false;
+        g_lastScanTriggerMs = millis();
+        return;
+    }
+    Serial.printf("# [SCAN] Background scan complete, raw result count=%d\n", n);
+    storeScanResults(n);
+    g_scanInProgress = false;
+    g_lastScanTriggerMs = millis();
+}
+
+void handleApScan() {
+    // A forced rescan briefly drops the AP, which would kill the very HTTP
+    // response we're in the middle of sending -- so just flag it and let the
+    // main loop perform the blip scan AFTER this request has been answered.
+    const bool forceRequested = g_webServer.hasArg("force");
+
+    JsonDocument doc;
+    JsonArray arr = doc["networks"].to<JsonArray>();
+    for (uint8_t i = 0; i < g_scanResultCount; ++i) {
+        JsonObject o = arr.add<JsonObject>();
+        o["ssid"] = g_scanResults[i].ssid;
+        o["rssi"] = g_scanResults[i].rssi;
+        o["secure"] = g_scanResults[i].secure;
+    }
+    doc["scanning"] = g_scanInProgress || forceRequested;
+
+    String out;
+    serializeJson(doc, out);
+    g_webServer.send(200, "application/json", out);
+
+    if (forceRequested) {
+        g_forceRescanRequested = true;
+    } else if (g_scanResultCount == 0 && !g_scanInProgress) {
+        triggerBackgroundScan();
+    }
+}
+
+// ============================================================================
 // Channel 2A: SoftAP Provisioning Portal ("Setu-ESP32-Setup" at 192.168.4.1)
 // ============================================================================
 
 void handleApRoot() {
     String html;
-    html.reserve(2200);
+    html.reserve(3600);
     html += F("<!DOCTYPE html><html><head><meta charset='utf-8'>"
               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
               "<title>Setu ESP32 Setup</title>"
@@ -1101,32 +1295,127 @@ void handleApRoot() {
               "h2{margin:0 0 8px;font-size:1.25rem;color:#14532d}p{margin:0 0 14px;font-size:.9rem;color:#475569}"
               ".meta{background:#f1f5f9;padding:10px;border-radius:8px;font-size:.82rem;margin-bottom:14px;line-height:1.5}"
               "label{display:block;font-size:.85rem;font-weight:600;margin:10px 0 4px}"
-              "input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem}"
+              "input,select{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem;background:#fff;color:#1b2620}"
               "button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:8px;background:#15803d;color:#fff;font-size:1rem;font-weight:600;cursor:pointer}"
+              ".ssidrow{display:flex;align-items:baseline;justify-content:space-between}"
+              ".rescan{font-size:.78rem;color:#15803d;font-weight:700;cursor:pointer;border:0;background:none;padding:0}"
+              ".adv-toggle{display:inline-block;margin-top:14px;font-size:.82rem;color:#15803d;font-weight:600;cursor:pointer;text-decoration:underline;background:none;border:0;padding:0}"
+              ".adv-box{display:none;margin-top:4px}.adv-box.show{display:block}"
+              ".savemsg{margin-top:12px;padding:10px 12px;border-radius:8px;font-size:.85rem;display:none}"
+              ".savemsg.ok{display:block;background:#e8f5e9;color:#14532d;border:1px solid #a5d6a7}"
+              ".savemsg.err{display:block;background:#fdecea;color:#842029;border:1px solid #f1948a}"
               "</style></head><body><div class='card'>"
               "<h2>Setu / SeriCare ESP32 Setup</h2>"
-              "<p>Configure Wi-Fi and Cloud Backend for direct WebSocket Push.</p>"
-              "<div class='meta'><b>Device ID:</b> ");
+              "<p>Pick your Wi-Fi network and enter its password to connect.</p>"
+              "<div class='meta'><b>Device ID:</b> <span id='devIdText'>");
     html += htmlEscape(buildDeviceId());
-    html += F("<br><b>MAC:</b> ");
+    html += F("</span><br><b>MAC:</b> ");
     html += htmlEscape(g_hardwareMac);
     html += F("<br><b>Firmware:</b> ");
     html += F(FIRMWARE_VERSION);
-    html += F("</div><form method='POST' action='/save'>"
-              "<label for='ssid'>Wi-Fi SSID</label>"
-              "<input id='ssid' name='ssid' required value='");
-    html += htmlEscape(g_cfg.wifiSsid);
-    html += F("' placeholder='Enter 2.4 GHz Wi-Fi name'>"
+    html += F("</div><div id='setupForm'>"
+              "<div class='ssidrow'><label for='ssid' style='margin:0'>Wi-Fi Network</label>"
+              "<button type='button' class='rescan' onclick='rescan()'>&#8635; Rescan</button></div>"
+              "<select id='ssid' name='ssid' required>"
+              "<option value='' disabled selected>Scanning for Wi-Fi networks&hellip;</option>"
+              "</select>"
+              "<button type='button' class='adv-toggle' style='margin-top:6px' onclick='toggleManual()'>Or type the network name manually</button>"
+              "<div class='adv-box' id='manualBox'>"
+              "<input id='ssidManual' placeholder='Type exact Wi-Fi name (SSID)'>"
+              "</div>"
               "<label for='pass'>Wi-Fi Password</label>"
               "<input id='pass' name='pass' type='password' placeholder='Leave blank for open Wi-Fi'>"
+              "<button type='button' class='adv-toggle' onclick='toggleAdvanced()'>Advanced settings</button>"
+              "<div class='adv-box' id='advBox'>"
               "<label for='api_base'>Backend URL</label>"
               "<input id='api_base' name='api_base' required value='");
     html += htmlEscape(g_cfg.apiBase);
     html += F("' placeholder='https://setu-8vh9.onrender.com'>"
               "<label for='dev_key'>Device Key (Optional)</label>"
               "<input id='dev_key' name='dev_key' type='password' placeholder='Leave blank to keep existing key'>"
-              "<button type='submit'>Save &amp; Connect</button>"
-              "</form></div></body></html>");
+              "</div>"
+              "<button type='button' id='saveBtn' onclick='submitWifi()'>Save &amp; Connect</button>"
+              "<div class='savemsg' id='saveMsg'></div>"
+              "</div></div>"
+              "<script>"
+              "function populate(sel,list){"
+                "sel.innerHTML='';"
+                "var ph=document.createElement('option');ph.value='';ph.disabled=true;"
+                "ph.selected=true;ph.textContent=list.length?'Select your Wi-Fi network':'No networks found \\u2014 tap Rescan';"
+                "sel.appendChild(ph);"
+                "list.forEach(function(n){"
+                  "var o=document.createElement('option');o.value=n.ssid;"
+                  "o.textContent=n.ssid+(n.secure?' \\uD83D\\uDD12':' (open)');"
+                  "sel.appendChild(o);"
+                "});"
+              "}"
+              "function loadNetworks(retries){"
+                "var sel=document.getElementById('ssid');"
+                "fetch('/scan').then(function(r){return r.json();}).then(function(d){"
+                  "var nets=d.networks||[];"
+                  "if(nets.length){populate(sel,nets);}"
+                  "else if(retries>0){setTimeout(function(){loadNetworks(retries-1);},1500);}"
+                  "else{populate(sel,[]);}"
+                "}).catch(function(){"
+                  "if(retries>0){setTimeout(function(){loadNetworks(retries-1);},1500);}"
+                "});"
+              "}"
+              "function loadNetworksRescan(retries){"
+                "var sel=document.getElementById('ssid');"
+                "fetch('/scan').then(function(r){return r.json();}).then(function(d){"
+                  "if(d.scanning&&retries>0){setTimeout(function(){loadNetworksRescan(retries-1);},1500);return;}"
+                  "populate(sel,d.networks||[]);"
+                "}).catch(function(){"
+                  "if(retries>0){setTimeout(function(){loadNetworksRescan(retries-1);},1500);}"
+                "});"
+              "}"
+              "function rescan(){"
+                "var sel=document.getElementById('ssid');"
+                "sel.innerHTML='<option value=\"\" disabled selected>Scanning\\u2026 your phone may blip offline for a moment</option>';"
+                "fetch('/scan?force=1').catch(function(){});"
+                "setTimeout(function(){loadNetworksRescan(14);},1200);"
+              "}"
+              "function toggleAdvanced(){document.getElementById('advBox').classList.toggle('show');}"
+              "function toggleManual(){"
+                "var box=document.getElementById('manualBox');"
+                "var showing=box.classList.toggle('show');"
+                "document.getElementById('ssid').disabled=showing;"
+                "if(showing){document.getElementById('ssidManual').focus();}"
+              "}"
+              "function submitWifi(){"
+                "var manual=document.getElementById('ssidManual').value.trim();"
+                "var ssid=manual||document.getElementById('ssid').value;"
+                "var msg=document.getElementById('saveMsg');"
+                "if(!ssid){"
+                  "msg.className='savemsg err';msg.textContent='Please pick or type a Wi-Fi network name first.';return;"
+                "}"
+                "var btn=document.getElementById('saveBtn');"
+                "btn.disabled=true;btn.textContent='Saving\\u2026';"
+                "msg.className='savemsg';msg.textContent='';"
+                "var body=new URLSearchParams();"
+                "body.set('ssid',ssid);"
+                "body.set('pass',document.getElementById('pass').value);"
+                "body.set('api_base',document.getElementById('api_base').value);"
+                "body.set('dev_key',document.getElementById('dev_key').value);"
+                "fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body.toString()})"
+                  ".then(function(r){"
+                    "btn.disabled=false;btn.textContent='Save & Connect';"
+                    "if(r.ok){"
+                      "msg.className='savemsg ok';"
+                      "var devId=document.getElementById('devIdText').textContent;"
+                      "msg.innerHTML='<b>Saved!</b> The board is now connecting to <b>'+ssid+'</b> and the SeriCare cloud. '"
+                        "+'You can close this page \\u2014 ask your administrator to link Device ID <b>'+devId+'</b> to your farmer account.';"
+                    "}else{"
+                      "msg.className='savemsg err';msg.textContent='Could not save settings (device responded with an error). Please try again.';"
+                    "}"
+                  "}).catch(function(){"
+                    "btn.disabled=false;btn.textContent='Save & Connect';"
+                    "msg.className='savemsg err';msg.textContent='Could not reach the device. Make sure you are still connected to its Wi-Fi hotspot, then try again.';"
+                  "});"
+              "}"
+              "loadNetworks(8);"
+              "</script>"
+              "</body></html>");
     g_webServer.send(200, "text/html", html);
 }
 
@@ -1136,13 +1425,19 @@ void handleApSave() {
     String api  = normalizeApiBase(g_webServer.arg("api_base"));
     String key  = g_webServer.arg("dev_key");
 
-    ssid.trim();
+    // NOTE: do NOT trim ssid -- Wi-Fi network names can legitimately contain
+    // leading/trailing spaces (seen in the wild, e.g. "Ashraya 1st floor ").
+    // Trimming silently breaks the exact-match connection attempt even though
+    // a generic scan still finds the network fine. Only check (on a copy)
+    // whether it's entirely blank.
     key.trim();
     if (api.length() == 0) {
         api = DEFAULT_API_BASE_URL;
     }
 
-    if (ssid.length() == 0) {
+    String ssidBlankCheck = ssid;
+    ssidBlankCheck.trim();
+    if (ssidBlankCheck.length() == 0) {
         g_webServer.send(400, "text/html",
                          F("<html><body><h3>Wi-Fi SSID cannot be empty.</h3><a href='/'>Go Back</a></body></html>"));
         return;
@@ -1202,16 +1497,30 @@ void handleApNotFound() {
 }
 
 void startSoftApPortal(bool apOnly) {
+    (void)apOnly;
     if (!g_apActive) {
-        WiFi.mode(apOnly ? WIFI_AP : WIFI_AP_STA);
+        // Scan for nearby networks FIRST, before any client can connect to the
+        // AP -- ESP32 cannot reliably scan once a phone is associated to the
+        // SoftAP (see performPreApBlockingScan()).
+        g_scanResultCount = 0;
+        performPreApBlockingScan();
+
+        // Always AP+STA: the STA radio stays idle/disconnected but lets the
+        // ESP32 attempt best-effort background rescans for the setup page's
+        // dropdown while the AP side serves the portal.
+        WiFi.mode(WIFI_AP_STA);
         WiFi.softAP(SOFTAP_SSID);
         delay(50);
         WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+
+        g_dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+        g_dnsServer.start(DNS_PORT, "*", IPAddress(192, 168, 4, 1));
 
         if (!g_webServerStarted) {
             g_webServer.on("/", HTTP_GET, handleApRoot);
             g_webServer.on("/save", HTTP_POST, handleApSave);
             g_webServer.on("/status", HTTP_GET, handleApStatus);
+            g_webServer.on("/scan", HTTP_GET, handleApScan);
             g_webServer.onNotFound(handleApNotFound);
             g_webServer.begin();
             g_webServerStarted = true;
@@ -1226,6 +1535,7 @@ void stopSoftApPortal() {
     if (!g_apActive) {
         return;
     }
+    g_dnsServer.stop();
     if (g_webServerStarted) {
         g_webServer.stop();
         g_webServerStarted = false;
@@ -1531,6 +1841,13 @@ void maintainWifi() {
 
     if (g_apActive) {
         g_webServer.handleClient();
+        g_dnsServer.processNextRequest();
+        if (g_forceRescanRequested) {
+            g_forceRescanRequested = false;
+            performForcedApBlipScan();
+        } else {
+            pollWifiScan();
+        }
     }
 
     if (isPlaceholderValue(g_cfg.wifiSsid)) {
@@ -1568,6 +1885,21 @@ void maintainWifi() {
         const uint32_t retryInterval = g_apActive ? SOFTAP_FALLBACK_DELAY_MS : WIFI_RETRY_INTERVAL_MS;
         if (now - g_lastWifiAttemptMs >= retryInterval) {
             triggerWifiReconnect();
+        }
+
+        static uint32_t s_lastWifiStatusLogMs = 0;
+        if (now - s_lastWifiStatusLogMs >= 2000) {
+            s_lastWifiStatusLogMs = now;
+            const wl_status_t st = WiFi.status();
+            const char* stName =
+                st == WL_IDLE_STATUS     ? "WL_IDLE_STATUS" :
+                st == WL_NO_SSID_AVAIL   ? "WL_NO_SSID_AVAIL (network not found/out of range)" :
+                st == WL_SCAN_COMPLETED  ? "WL_SCAN_COMPLETED" :
+                st == WL_CONNECT_FAILED  ? "WL_CONNECT_FAILED (likely wrong password)" :
+                st == WL_CONNECTION_LOST ? "WL_CONNECTION_LOST" :
+                st == WL_DISCONNECTED    ? "WL_DISCONNECTED" : "WL_UNKNOWN";
+            Serial.printf("# [WIFI] Still not connected to '%s' -> status=%d (%s)\n",
+                          g_cfg.wifiSsid.c_str(), static_cast<int>(st), stName);
         }
     }
 }
@@ -1642,32 +1974,41 @@ void maybeEmitWsTelemetry() {
 }
 
 // ============================================================================
-// Status LED Heartbeat
+// Single Onboard Status LED (GPIO2) -- Wi-Fi / Cloud / Command, One Light
 // ============================================================================
-
+// This board has exactly one software-controllable LED, so Wi-Fi, Cloud, and
+// Command-received states are each given a distinct, unambiguous signature
+// on that single light rather than requiring extra wired hardware:
+//   - Fast blink   (300ms period) -> Wi-Fi NOT connected (AP setup portal or retrying).
+//   - Slow heartbeat (one 150ms flash every 2s) -> Wi-Fi up, Cloud WebSocket not connected yet.
+//   - Medium blink (1s period, 50% duty) -> Cloud connected, waiting on Admin Dashboard assignment.
+//   - Near-solid ("breathing", on 1850ms / off 150ms) -> fully operational: Wi-Fi + Cloud + Assigned.
+//   - Brief bright pulse overriding any of the above -> a command was just received and applied
+//     (see triggerLedPulse(), called from applyActuatorState() for every actuator change).
 void updateStatusLed() {
     const uint32_t now = millis();
+
+    // Command-received pulse always takes priority over the background pattern.
     if (now < g_ledFlashUntilMs) {
+        if (!g_ledState) {
+            g_ledState = true;
+            digitalWrite(PIN_STATUS_LED, HIGH);
+        }
         return;
     }
 
-    uint32_t periodMs = 2000;
-    uint32_t onMs = 150;
+    uint32_t periodMs;
+    uint32_t onMs;
     if (g_testStep > 0 || (g_lastInterlockMs > 0 && now - g_lastInterlockMs < 3000)) {
-        periodMs = 200;
-        onMs = 100;
-    } else if (g_apActive && WiFi.status() != WL_CONNECTED) {
-        periodMs = 500;
-        onMs = 250;
-    } else if (g_wsConnected && g_assigned) {
-        periodMs = 1000;
-        onMs = 920;
-    } else if (g_wsConnected) {
-        periodMs = 1000;
-        onMs = 500;
-    } else if (WiFi.status() == WL_CONNECTED) {
-        periodMs = 1000;
-        onMs = 200;
+        periodMs = 200;  onMs = 100;    // Self-test running, or just recovered from a safety interlock.
+    } else if (WiFi.status() != WL_CONNECTED) {
+        periodMs = 300;  onMs = 150;    // Not on Wi-Fi yet: AP setup portal or retrying.
+    } else if (!g_wsConnected) {
+        periodMs = 2000; onMs = 150;    // Wi-Fi up, Cloud not connected yet: slow heartbeat.
+    } else if (!g_assigned) {
+        periodMs = 1000; onMs = 500;    // Cloud connected, waiting on Admin Dashboard assignment.
+    } else {
+        periodMs = 2000; onMs = 1850;   // Fully operational: Wi-Fi + Cloud + Assigned.
     }
 
     const uint32_t phase = now % periodMs;

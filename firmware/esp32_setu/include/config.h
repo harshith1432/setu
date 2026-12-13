@@ -13,8 +13,9 @@ constexpr uint8_t PIN_HEATER       = 25;  // Heater relay (interlocked against c
 constexpr uint8_t PIN_COOLER       = 26;  // Cooler relay (coupled with PIN_COOLER_MOTOR)
 constexpr uint8_t PIN_COOLER_MOTOR = 19;  // Cooler pump/motor relay (always mirrors PIN_COOLER)
 constexpr uint8_t PIN_FAN          = 27;  // Ventilation / exhaust fan relay
-constexpr uint8_t PIN_LIGHT_RELAY  = 32;  // Bulb digital ON/OFF relay (no PWM chatter)
-constexpr uint8_t PIN_LIGHT_PWM    = 33;  // Bulb dimmer LEDC PWM output (5 kHz, 8-bit 0..255)
+// GPIO32 is now free: the bulb's old separate ON/OFF relay was merged into
+// PIN_LIGHT_PWM alone -- 0% duty IS off, no second pin needed.
+constexpr uint8_t PIN_LIGHT_PWM    = 33;  // Bulb: single pin, both on/off and dimming (5 kHz PWM, 8-bit 0..255). 0% = off.
 
 // --- Onboard Status LED ---
 constexpr uint8_t PIN_STATUS_LED   = 2;   // ESP32 DevKit v1 onboard blue LED
