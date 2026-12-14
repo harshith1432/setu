@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/setu_provider.dart';
 import '../l10n/app_localizations.dart';
+import '../models/live_sensor_facts.dart';
 import '../widgets/visual_comfort_chart.dart';
 
 class EnvironmentScreen extends StatefulWidget {
@@ -115,7 +116,7 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
           // Visual Temperature Chart with Shaded Band
           VisualComfortChart(
             title: l10n.translate('temperature'),
-            currentVal: '${shed.indoorTemp}°C',
+            currentVal: shed.tempText,
             idealZoneText: 'Ideal Zone (${stage.tempMin.toStringAsFixed(0)}C-${stage.tempMax.toStringAsFixed(0)}C)',
             topLabel: l10n.translate('tooHot'),
             midLabel: l10n.translate('ideal'),
@@ -128,7 +129,7 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
           // Visual Humidity Chart with Shaded Band
           VisualComfortChart(
             title: l10n.translate('humidity'),
-            currentVal: '${shed.indoorHumidity.toInt()}%',
+            currentVal: shed.humidityText,
             idealZoneText: 'Ideal Zone (${stage.humMin.toInt()}%-${stage.humMax.toInt()}%)',
             topLabel: l10n.translate('tooHigh'),
             midLabel: l10n.translate('ideal'),
@@ -138,13 +139,13 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
           ),
           const SizedBox(height: 14),
 
-          // Visual Air Quality Chart (CO2 Protection)
+          // Visual Air Quality Chart (gas sensor index, 100% = clean air)
           VisualComfortChart(
-            title: 'Air Quality (CO₂ Concentration)',
-            currentVal: '${shed.indoorAirQuality.toInt()}%',
-            idealZoneText: 'Safe (>= 80%)',
+            title: 'Air Quality (Gas Sensor)',
+            currentVal: shed.airText,
+            idealZoneText: 'Safe (>= ${shed.airQualityTarget.toInt()}%)',
             topLabel: 'Clean (100%)',
-            midLabel: 'Target (>= 80%)',
+            midLabel: 'Target (>= ${shed.airQualityTarget.toInt()}%)',
             bottomLabel: 'Stale / Fan ON',
             lineColor: const Color(0xFF00897B),
             normalizedPoints: const [0.85, 0.88, 0.82, 0.80, 0.86, 0.88],
@@ -154,7 +155,7 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
           // Visual Light Intensity Chart (Research 15-30 Lux)
           VisualComfortChart(
             title: 'Light Intensity (Lux)',
-            currentVal: '${shed.indoorLightLux.toInt()} Lux',
+            currentVal: shed.lightText,
             idealZoneText: 'Ideal (15–30 Lux)',
             topLabel: 'Bright (> 40)',
             midLabel: 'Ideal (15–30)',
@@ -213,16 +214,17 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
                     mainAxisSpacing: 8,
                     childAspectRatio: 2.2,
                     children: [
-                      _buildMetricCell('Indoor Temp', '${shed.indoorTemp} °C'),
-                      _buildMetricCell('Indoor Humidity', '${shed.indoorHumidity.toInt()} %'),
-                      _buildMetricCell('Air Quality (CO₂)', '${shed.indoorAirQuality.toInt()} %', isGreen: shed.indoorAirQuality >= shed.airQualityTarget),
-                      _buildMetricCell('Light Intensity', '${shed.indoorLightLux.toInt()} Lux'),
+                      _buildMetricCell('Indoor Temp', shed.tempText),
+                      _buildMetricCell('Indoor Humidity', shed.humidityText),
+                      _buildMetricCell('Air Quality', shed.airText, isGreen: shed.airOk && !shed.isAirLow),
+                      _buildMetricCell('Light Intensity', shed.lightText),
                       _buildMetricCell('Bulb Brightness', '${shed.actuators.lightBrightness} % PWM', isGreen: shed.actuators.light),
                       _buildMetricCell('Photoperiod Cycle', shed.photoperiodMode),
                       _buildMetricCell('Outside Temp (Live)', '${shed.outsideTemp} °C'),
                       _buildMetricCell('Outside Humidity (Live)', '${shed.outsideHumidity.toInt()} %'),
-                      _buildMetricCell('Device Node', 'ESP32 Online', isGreen: true),
                       _buildMetricCell('Ventilation Fan', shed.actuators.fan ? 'Active' : 'Standby', isGreen: shed.actuators.fan),
+                      for (final fact in liveSensorFacts(shed))
+                        _buildMetricCell(fact.label, fact.value, isGreen: fact.good),
                     ],
                   ),
                 ],

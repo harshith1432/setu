@@ -211,9 +211,9 @@ class StartingPageScreen extends StatelessWidget {
                     const Divider(height: 22, color: Color(0xFFF0F4EF)),
                     Row(
                       children: [
-                        Expanded(child: _buildQuickMetric('Indoor Temp', '${provider.shedData.indoorTemp}°C', 'Ideal')),
+                        Expanded(child: _buildQuickMetric('Indoor Temp', provider.shedData.tempText, 'Ideal')),
                         Container(width: 1, height: 32, color: const Color(0xFFE0E7DC)),
-                        Expanded(child: _buildQuickMetric('Humidity', '${provider.shedData.indoorHumidity.toInt()}%', 'Balanced')),
+                        Expanded(child: _buildQuickMetric('Humidity', provider.shedData.humidityText, 'Balanced')),
                         Container(width: 1, height: 32, color: const Color(0xFFE0E7DC)),
                         Expanded(child: _buildQuickMetric('Stage', provider.currentStageInfo.name, 'Targets Met')),
                       ],

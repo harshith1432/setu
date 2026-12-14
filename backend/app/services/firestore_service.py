@@ -1057,6 +1057,7 @@ class FirestoreService:
                 "is_advanced_mode",
                 "air_quality_target",
                 "light_lux_target",
+                "current_stage",
                 "hardware_applied_state",
                 "last_device_sync_at",
                 "owner_farmer_id",

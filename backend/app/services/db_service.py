@@ -1890,6 +1890,10 @@ def reset_stage_thresholds() -> List[Dict[str, Any]]:
 
 # --- Telemetry Persistence Operations ---
 
+def _float_or(value: Any, default: float) -> float:
+    return default if value is None else float(value)
+
+
 def save_telemetry_reading(reading: Dict[str, Any]) -> None:
     """
     Persists a single telemetry reading into PostgreSQL table 'shed_telemetry'.
@@ -1935,8 +1939,8 @@ def save_telemetry_reading(reading: Dict[str, Any]) -> None:
                 "indoor_hum": float(reading.get("indoor_hum", reading.get("humidity", 75.0))),
                 "air_quality": float(reading.get("air_quality", 88.0)),
                 "light_lux": float(reading.get("light_lux", 22.0)),
-                "outside_temp": float(reading.get("outside_temp", reading.get("outside_temperature", 30.0))),
-                "outside_hum": float(reading.get("outside_hum", reading.get("outside_humidity", 60.0))),
+                "outside_temp": _float_or(reading.get("outside_temp", reading.get("outside_temperature")), 30.0),
+                "outside_hum": _float_or(reading.get("outside_hum", reading.get("outside_humidity")), 60.0),
                 "cooler": bool(reading.get("cooler", False)),
                 "heater": bool(reading.get("heater", False)),
                 "fan": bool(reading.get("fan", False)),
@@ -2006,8 +2010,8 @@ def save_telemetry_batch(records: List[Dict[str, Any]]) -> int:
                     "indoor_hum": float(r.get("indoor_hum", r.get("humidity", 75.0))),
                     "air_quality": float(r.get("air_quality", 88.0)),
                     "light_lux": float(r.get("light_lux", 22.0)),
-                    "outside_temp": float(r.get("outside_temp", r.get("outside_temperature", 30.0))),
-                    "outside_hum": float(r.get("outside_hum", r.get("outside_humidity", 60.0))),
+                    "outside_temp": _float_or(r.get("outside_temp", r.get("outside_temperature")), 30.0),
+                    "outside_hum": _float_or(r.get("outside_hum", r.get("outside_humidity")), 60.0),
                     "cooler": bool(r.get("cooler", False)),
                     "heater": bool(r.get("heater", False)),
                     "fan": bool(r.get("fan", False)),

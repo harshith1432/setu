@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 1010" width="1120" height="1010" font-family="Segoe UI, Arial, sans-serif" role="img"><title>Setu ESP32 sensor wiring</title><desc>DHT11 signal to G4, MQ gas sensor AO through a resistor divider to G34, LDR divider to G35.</desc>
+<rect width="1120" height="1010" fill="#FFFFFF"/>
+<text x="40" y="44" font-size="26" fill="#1C251D" font-weight="700" text-anchor="start">Setu ESP32 sensor wiring</text>
+<text x="40" y="70" font-size="16" fill="#4B5A50" font-weight="400" text-anchor="start">Unplug USB and all power before wiring. Every GND joins together.</text>
+<rect x="40" y="104" width="1040" height="170" rx="12" fill="#263238" stroke="#263238" stroke-width="1"/>
+<rect x="846" y="154" width="150" height="70" rx="4" fill="#B0BEC5" stroke="#78909C" stroke-width="1"/>
+<text x="921" y="194" font-size="14" fill="#263238" font-weight="700" text-anchor="middle">ESP32-WROOM-32</text>
+<rect x="52" y="164" width="44" height="50" rx="4" fill="#CFD8DC" stroke="#90A4AE" stroke-width="1"/>
+<text x="74" y="194" font-size="13" fill="#263238" font-weight="700" text-anchor="middle">USB</text>
+<rect x="58" y="114" width="50" height="24" rx="5" fill="#D32F2F" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="83" y="131" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">V5</text>
+<text x="136" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">CMD</text>
+<text x="189" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SD3</text>
+<text x="242" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SD2</text>
+<text x="295" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G13</text>
+<rect x="323" y="114" width="50" height="24" rx="5" fill="#222222" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="348" y="131" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<text x="401" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G12</text>
+<text x="454" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G14</text>
+<rect x="482" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
+<text x="507" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G27</text>
+<text x="507" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">fan</text>
+<rect x="535" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
+<text x="560" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G26</text>
+<text x="560" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">cooler</text>
+<rect x="588" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
+<text x="613" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G25</text>
+<text x="613" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">heater</text>
+<rect x="641" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
+<text x="666" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G33</text>
+<text x="666" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">light</text>
+<text x="719" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G32</text>
+<rect x="747" y="114" width="50" height="24" rx="5" fill="#7B1FA2" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="772" y="131" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">G35</text>
+<rect x="800" y="114" width="50" height="24" rx="5" fill="#2E7D32" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="825" y="131" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">G34</text>
+<text x="878" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SN</text>
+<text x="931" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SP</text>
+<text x="984" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">EN</text>
+<rect x="1012" y="114" width="50" height="24" rx="5" fill="#E67E00" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="1037" y="131" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">3V3</text>
+<text x="83" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">CLK</text>
+<text x="136" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SD0</text>
+<text x="189" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">SD1</text>
+<text x="242" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G15</text>
+<text x="295" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G2</text>
+<text x="348" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G0</text>
+<rect x="376" y="242" width="50" height="24" rx="5" fill="#1565C0" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="401" y="259" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">G4</text>
+<text x="454" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G16</text>
+<text x="507" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G17</text>
+<text x="560" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G5</text>
+<text x="613" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G18</text>
+<rect x="641" y="242" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
+<text x="666" y="259" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G19</text>
+<text x="666" y="234" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">pump</text>
+<rect x="694" y="242" width="50" height="24" rx="5" fill="#222222" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="719" y="259" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<text x="772" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G21</text>
+<text x="825" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">RXD</text>
+<text x="878" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">TXD</text>
+<text x="931" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G22</text>
+<text x="984" y="259" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G23</text>
+<rect x="1012" y="242" width="50" height="24" rx="5" fill="#222222" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="1037" y="259" font-size="14" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<text x="128" y="186" font-size="15" fill="#ECEFF1" font-weight="600" text-anchor="start">Pins as printed on your 38-pin board, USB port on the left.</text>
+<text x="128" y="208" font-size="15" fill="#CFD8DC" font-weight="400" text-anchor="start">Coloured: sensors. Yellow: outputs you already connected.</text>
+<rect x="40" y="294" width="1040" height="190" rx="12" fill="#F8FAF7" stroke="#D5DDD6" stroke-width="1.5"/>
+<text x="62" y="326" font-size="19" fill="#1C251D" font-weight="700" text-anchor="start">1. DHT11: temp and humidity</text>
+<text x="62" y="348" font-size="14.5" fill="#4B5A50" font-weight="400" text-anchor="start">No extra parts needed.</text>
+<rect x="380" y="318" width="170" height="142" rx="8" fill="#E3F2FD" stroke="#1565C0" stroke-width="1.5"/>
+<text x="465" y="394" font-size="18" fill="#1C251D" font-weight="700" text-anchor="middle">DHT11</text>
+<polyline points="550,342 900,342" fill="none" stroke="#1565C0" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="342" r="6" fill="#1565C0"/>
+<text x="562" y="333" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">S</text>
+<rect x="900" y="325" width="104" height="34" rx="17" fill="#1565C0" stroke="#1565C0" stroke-width="1"/>
+<text x="952.0" y="348" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">G4</text>
+<polyline points="550,388 900,388" fill="none" stroke="#E67E00" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="388" r="6" fill="#E67E00"/>
+<text x="562" y="379" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">middle</text>
+<rect x="900" y="371" width="104" height="34" rx="17" fill="#E67E00" stroke="#E67E00" stroke-width="1"/>
+<text x="952.0" y="394" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">3V3</text>
+<polyline points="550,434 900,434" fill="none" stroke="#222222" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="434" r="6" fill="#222222"/>
+<text x="562" y="425" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">− (minus)</text>
+<rect x="900" y="417" width="104" height="34" rx="17" fill="#222222" stroke="#222222" stroke-width="1"/>
+<text x="952.0" y="440" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<rect x="40" y="500" width="1040" height="272" rx="12" fill="#F8FAF7" stroke="#D5DDD6" stroke-width="1.5"/>
+<text x="62" y="532" font-size="19" fill="#1C251D" font-weight="700" text-anchor="start">2. MQ gas sensor: air quality</text>
+<text x="62" y="554" font-size="14.5" fill="#4B5A50" font-weight="400" text-anchor="start">Needs three 10k resistors.</text>
+<text x="62" y="592" font-size="15" fill="#D32F2F" font-weight="700" text-anchor="start">AO can reach 5 V, but the</text>
+<text x="62" y="612" font-size="15" fill="#D32F2F" font-weight="700" text-anchor="start">ESP32 pin allows only 3.3 V.</text>
+<text x="62" y="632" font-size="15" fill="#D32F2F" font-weight="700" text-anchor="start">Never wire AO straight to G34.</text>
+<text x="62" y="666" font-size="14.5" fill="#4B5A50" font-weight="400" text-anchor="start">The sensor gets hot in use.</text>
+<text x="62" y="686" font-size="14.5" fill="#4B5A50" font-weight="400" text-anchor="start">That is normal.</text>
+<rect x="380" y="524" width="170" height="170" rx="8" fill="#E8F5E9" stroke="#2E7D32" stroke-width="1.5"/>
+<text x="465" y="604" font-size="18" fill="#1C251D" font-weight="700" text-anchor="middle">MQ module</text>
+<text x="465" y="626" font-size="14" fill="#4B5A50" font-weight="400" text-anchor="middle">(LM393 board)</text>
+<polyline points="550,544 900,544" fill="none" stroke="#D32F2F" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="544" r="6" fill="#D32F2F"/>
+<text x="562" y="535" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">VCC</text>
+<rect x="900" y="527" width="104" height="34" rx="17" fill="#D32F2F" stroke="#D32F2F" stroke-width="1"/>
+<text x="952.0" y="550" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">V5</text>
+<polyline points="550,584 900,584" fill="none" stroke="#222222" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="584" r="6" fill="#222222"/>
+<text x="562" y="575" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">GND</text>
+<rect x="900" y="567" width="104" height="34" rx="17" fill="#222222" stroke="#222222" stroke-width="1"/>
+<text x="952.0" y="590" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<circle cx="550" cy="620" r="6" fill="#9AA5A0"/>
+<text x="562" y="625" font-size="15" fill="#5F6B64" font-weight="400" text-anchor="start">DO: unused</text>
+<polyline points="550,660 640,660" fill="none" stroke="#2E7D32" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="640" y="648" width="58" height="24" rx="5" fill="#F3E2C0" stroke="#8D6E3F" stroke-width="1.5"/>
+<text x="669" y="641" font-size="15" fill="#5D4520" font-weight="700" text-anchor="middle">10k</text>
+<polyline points="698,660 900,660" fill="none" stroke="#2E7D32" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="550" cy="660" r="6" fill="#2E7D32"/>
+<text x="562" y="651" font-size="15" fill="#1C251D" font-weight="700" text-anchor="start">AO</text>
+<rect x="900" y="643" width="104" height="34" rx="17" fill="#2E7D32" stroke="#2E7D32" stroke-width="1"/>
+<text x="952.0" y="666" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">G34</text>
+<circle cx="780" cy="660" r="6" fill="#2E7D32"/>
+<polyline points="780,660 780,674" fill="none" stroke="#2E7D32" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="780,660 780,722 720,722" fill="none" stroke="#2E7D32" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="662" y="710" width="58" height="24" rx="5" fill="#F3E2C0" stroke="#8D6E3F" stroke-width="1.5"/>
+<text x="691" y="703" font-size="15" fill="#5D4520" font-weight="700" text-anchor="middle">10k</text>
+<polyline points="662,722 632,722" fill="none" stroke="#2E7D32" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="574" y="710" width="58" height="24" rx="5" fill="#F3E2C0" stroke="#8D6E3F" stroke-width="1.5"/>
+<text x="603" y="703" font-size="15" fill="#5D4520" font-weight="700" text-anchor="middle">10k</text>
+<polyline points="574,722 520,722" fill="none" stroke="#222222" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="416" y="705" width="104" height="34" rx="17" fill="#222222" stroke="#222222" stroke-width="1"/>
+<text x="468.0" y="728" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+<rect x="40" y="788" width="1040" height="196" rx="12" fill="#F8FAF7" stroke="#D5DDD6" stroke-width="1.5"/>
+<text x="62" y="820" font-size="19" fill="#1C251D" font-weight="700" text-anchor="start">3. LDR: light level</text>
+<text x="62" y="842" font-size="14.5" fill="#4B5A50" font-weight="400" text-anchor="start">Needs one 10k resistor. Either leg first.</text>
+<polyline points="484,848 560,848" fill="none" stroke="#E67E00" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="380" y="831" width="104" height="34" rx="17" fill="#E67E00" stroke="#E67E00" stroke-width="1"/>
+<text x="432.0" y="854" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">3V3</text>
+<circle cx="592" cy="848" r="32" fill="#F3E5F5" stroke="#7B1FA2" stroke-width="2"/>
+<path d="M574 838 h36 v8 h-36 v8 h36 v8 h-36" fill="none" stroke="#7B1FA2" stroke-width="2.5"/>
+<text x="592" y="902" font-size="16" fill="#1C251D" font-weight="700" text-anchor="middle">LDR</text>
+<polyline points="624,848 900,848" fill="none" stroke="#7B1FA2" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="900" y="831" width="104" height="34" rx="17" fill="#7B1FA2" stroke="#7B1FA2" stroke-width="1"/>
+<text x="952.0" y="854" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">G35</text>
+<circle cx="780" cy="848" r="6" fill="#7B1FA2"/>
+<polyline points="780,848 780,872" fill="none" stroke="#7B1FA2" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="768" y="872" width="24" height="50" rx="5" fill="#F3E2C0" stroke="#8D6E3F" stroke-width="1.5"/>
+<text x="800" y="902" font-size="15" fill="#5D4520" font-weight="700" text-anchor="start">10k</text>
+<polyline points="780,922 780,948 900,948" fill="none" stroke="#222222" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="900" y="931" width="104" height="34" rx="17" fill="#222222" stroke="#222222" stroke-width="1"/>
+<text x="952.0" y="954" font-size="16" fill="#fff" font-weight="700" text-anchor="middle">GND</text>
+</svg>

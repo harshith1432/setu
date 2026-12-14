@@ -5,6 +5,7 @@ import io
 import csv
 import asyncio
 import logging
+import time
 from fastapi import WebSocket
 
 from app.models.schemas import TelemetryPayload, TelemetryBatchPayload, ActuatorStates, ShedOverview
@@ -87,6 +88,13 @@ class ConnectionManager:
                     asyncio.create_task(self.broadcast(message))
         except Exception:
             pass
+
+
+# A board's live report counts as current for this long (it reports at least once a minute).
+LIVE_REPORT_SECONDS = 180.0
+# Live readings stay in memory; the database gets one this often, or at once when a relay switches.
+TELEMETRY_PERSIST_SECONDS = 30.0
+MAX_METRICS = 32
 
 
 class TelemetryService:
@@ -184,6 +192,12 @@ class TelemetryService:
                     session["humidity_target"] = float(fs_doc["humidity_target"])
                 if fs_doc.get("is_advanced_mode") is not None:
                     session["is_advanced_mode"] = bool(fs_doc["is_advanced_mode"])
+                stage = fs_doc.get("current_stage")
+                if isinstance(stage, int) and stage in STAGE_THRESHOLDS:
+                    session["current_stage"] = stage
+                for key in ("air_quality_target", "light_lux_target"):
+                    if fs_doc.get(key) is not None:
+                        session[key] = float(fs_doc[key])
                 if fs_doc.get("updated_at"):
                     session["updated_at"] = fs_doc["updated_at"]
                 settings_doc = fs_doc.get("settings")
@@ -194,9 +208,176 @@ class TelemetryService:
                         session["temp_target"] = float(settings_doc["custom_temp_target"])
                     if settings_doc.get("custom_hum_target") is not None and fs_doc.get("humidity_target") is None:
                         session["humidity_target"] = float(settings_doc["custom_hum_target"])
+                self._adopt_cloud_settings(shed_id, fs_doc)
         except Exception as e:
             logger.debug("Firestore hydrate shed notice: %s", e)
         return session
+
+    @staticmethod
+    def _resolve_control(shed_id: str, session: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        The one place that decides mode and thresholds for a shed: the farmer's own values in
+        advanced mode, otherwise the standard for the current growth stage.
+        """
+        stage = session.get("current_stage") or 3
+        defaults = STAGE_THRESHOLDS.get(stage, STAGE_THRESHOLDS[3])
+        cfg = get_shed_settings(shed_id)
+        if cfg:
+            advanced = bool(cfg.get("is_advanced_mode", False))
+            auto = bool(cfg.get("is_auto_mode", True))
+            temp, hum = cfg.get("custom_temp_target"), cfg.get("custom_hum_target")
+            air, lux = cfg.get("custom_air_quality_target"), cfg.get("custom_light_lux_target")
+        else:
+            advanced = bool(session.get("is_advanced_mode", False))
+            auto = bool(session.get("is_auto_mode", True))
+            temp, hum = session.get("temp_target"), session.get("humidity_target")
+            air, lux = session.get("air_quality_target"), session.get("light_lux_target")
+
+        if not advanced or temp is None:
+            temp = round((defaults["temp_min"] + defaults["temp_max"]) / 2.0, 1)
+            hum = round((defaults["hum_min"] + defaults["hum_max"]) / 2.0, 1)
+        lux = float(lux or 25.0)
+        if not advanced and stage == 5:
+            lux = min(lux, 10.0)  # spinning larvae need dim light
+        return {
+            "is_advanced_mode": advanced,
+            "is_auto_mode": auto,
+            "temp_target": float(temp),
+            "humidity_target": float(hum or 75.0),
+            "air_quality_target": float(air or 80.0),
+            "light_lux_target": lux,
+        }
+
+    def _adopt_cloud_settings(self, shed_id: str, data: Dict[str, Any]) -> None:
+        """The app also writes sheds/{id} directly. Take its mode and thresholds over into the settings store."""
+        if "is_auto_mode" not in data:
+            return
+        cfg = get_shed_settings(shed_id) or {}
+        advanced = bool(data.get("is_advanced_mode", cfg.get("is_advanced_mode", False)))
+        wanted = {
+            "is_advanced_mode": advanced,
+            "is_auto_mode": bool(data["is_auto_mode"]),
+            "custom_temp_target": cfg.get("custom_temp_target"),
+            "custom_hum_target": cfg.get("custom_hum_target"),
+            "custom_air_quality_target": data.get("air_quality_target") or cfg.get("custom_air_quality_target") or 80.0,
+            "custom_light_lux_target": data.get("light_lux_target") or cfg.get("custom_light_lux_target") or 25.0,
+            "custom_light_brightness": cfg.get("custom_light_brightness") or 0,
+        }
+        if advanced:
+            wanted["custom_temp_target"] = data.get("temp_target") or wanted["custom_temp_target"]
+            wanted["custom_hum_target"] = data.get("humidity_target") or wanted["custom_hum_target"]
+        if any(cfg.get(key) != value for key, value in wanted.items()):
+            save_shed_settings(shed_id=shed_id, updated_by="cloud_sync", sync_firestore=False, **wanted)
+
+    def set_edge_control(self, shed_id: str, enabled: bool) -> None:
+        """Remembers whether this shed's board runs the thresholds itself (firmware 1.1 and later)."""
+        self._get_or_create_shed(shed_id)["edge_control"] = enabled
+
+    @staticmethod
+    def _clean_metrics(raw: Any) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        items = [(str(k)[:40], v) for k, v in raw.items() if isinstance(v, (bool, int, float))]
+        return dict(items[:MAX_METRICS])
+
+    @staticmethod
+    def _live_metrics(session: Dict[str, Any]) -> Dict[str, Any]:
+        live = session.get("live")
+        if live and time.monotonic() - live["at"] <= LIVE_REPORT_SECONDS:
+            return live["metrics"]
+        return {}
+
+    @staticmethod
+    def _describe_edge_status(
+        act: ActuatorStates, metrics: Dict[str, Any], *, temp: float, hum: float, air: float, control: Dict[str, Any]
+    ) -> Optional[tuple[str, str, str]]:
+        """Status text for what the board is really doing, or None when nothing special is running."""
+        if metrics.get("temp_hum_ok") is False:
+            return (
+                "CRITICAL",
+                "Temperature Sensor Not Responding",
+                "Check the DHT11 wiring. Heater and cooler stay off until it works again.",
+            )
+        target = control["temp_target"]
+        if act.cooler:
+            return ("TOO_WARM", "Too Warm — Cooling Active",
+                    f"Shed is {temp:.1f}°C (target {target:.1f}°C). Cooler, water pump and fan are running.")
+        if act.heater:
+            return ("TOO_COOL", "Too Cool — Heating Active",
+                    f"Shed is {temp:.1f}°C (target {target:.1f}°C). Heater is running.")
+        if act.fan and metrics.get("air_ok") and air < control["air_quality_target"] + 4.0:
+            return ("AIR_LOW", "Air Quality Low — Ventilation Active",
+                    f"Air quality is {air:.0f}% (target {control['air_quality_target']:.0f}%). Fan is running.")
+        if act.fan:
+            return ("HIGH_HUMIDITY", "Too Humid — Ventilation Active",
+                    f"Humidity is {hum:.0f}% (target {control['humidity_target']:.0f}%). Fan is running.")
+        return None
+
+    def record_device_report(
+        self, shed_id: str, device_id: str, data: Dict[str, Any], firmware_version: str = "1.0.0"
+    ) -> None:
+        """Takes one TELEMETRY frame from a board, including frames where some sensors are not working."""
+        edge = bool(data.get("edge_control"))
+        metrics = self._clean_metrics(data.get("metrics"))
+        reported = data.get("actuators")
+        actuators = None
+        if edge and isinstance(reported, dict):
+            actuators = self._normalize_actuators(ActuatorStates(**{
+                key: reported[key] for key in ActuatorStates.model_fields if reported.get(key) is not None
+            }))
+
+        if data.get("temperature") is not None and data.get("humidity") is not None:
+            # A sensor that is silent stays None on new boards; old firmware always sends a number.
+            self.record_reading(TelemetryPayload(
+                shed_id=shed_id,
+                device_id=device_id,
+                temperature=float(data["temperature"]),
+                humidity=float(data["humidity"]),
+                air_quality=data.get("air_quality", None if edge else 88.0),
+                light_lux=data.get("light_lux", None if edge else 22.0),
+                outside_temperature=data.get("outside_temperature"),
+                outside_humidity=data.get("outside_humidity"),
+                sequence_number=data.get("sequence_number"),
+                firmware_version=firmware_version,
+                edge_control=edge,
+                actuators=actuators,
+                metrics=metrics,
+            ))
+            return
+        if not edge:
+            return
+
+        # No temperature: nothing to store in the history, but keep air, light and relay state live.
+        session = self._hydrate_shed_from_firestore(shed_id)
+        session["edge_control"] = True
+        session["live"] = {"at": time.monotonic(), "metrics": metrics}
+        if actuators is not None and self._resolve_control(shed_id, session)["is_auto_mode"]:
+            session["actuators"] = actuators
+        session["latest_reading"] = {
+            "indoor_temp": 0.0,
+            "indoor_hum": 0.0,
+            **(session.get("latest_reading") or {}),
+            "shed_id": shed_id,
+            "timestamp": datetime.now(timezone.utc),
+            "air_quality": data.get("air_quality"),
+            "light_lux": data.get("light_lux"),
+        }
+        session["latest_reading_at"] = time.monotonic()
+
+    def set_auto_mode(self, shed_id: str, is_auto: bool, caller_user: Optional[str] = "operator") -> ShedOverview:
+        """Switches between automatic and manual while keeping the thresholds as they are."""
+        session = self._hydrate_shed_from_firestore(shed_id)
+        control = self._resolve_control(shed_id, session)
+        return self.update_setpoints(
+            shed_id=shed_id,
+            is_auto=is_auto,
+            is_advanced_mode=control["is_advanced_mode"],
+            temp_target=control["temp_target"],
+            hum_target=control["humidity_target"],
+            air_quality_target=control["air_quality_target"],
+            light_lux_target=control["light_lux_target"],
+            caller_user=caller_user,
+        )
 
     def record_reading(self, payload: TelemetryPayload) -> ShedOverview:
         """
@@ -204,32 +385,22 @@ class TelemetryService:
         Processes rules, persists reading, evaluates variation alerts in background,
         and constructs overview directly without synchronous upstream HTTP or DB roundtrips.
         """
-        session = self._get_or_create_shed(payload.shed_id)
+        session = self._hydrate_shed_from_firestore(payload.shed_id)
+        edge = payload.edge_control
+        if not edge and payload.device_id is None and self._live_metrics(session):
+            # A real board is reporting this shed; a copy without a device ID must not overwrite it.
+            return self.get_shed_overview(payload.shed_id)
         current_stage = session.get("current_stage", 3)
 
-        shed_cfg = get_shed_settings(payload.shed_id)
-        if shed_cfg:
-            is_advanced_mode = bool(shed_cfg.get("is_advanced_mode", False))
-            is_auto_mode = bool(shed_cfg.get("is_auto_mode", True))
-            custom_temp = shed_cfg.get("custom_temp_target")
-            custom_hum = shed_cfg.get("custom_hum_target")
-            if is_advanced_mode and custom_temp is not None:
-                temp_target = float(custom_temp)
-                hum_target = float(custom_hum or 75.0)
-            else:
-                stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
-                temp_target = round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
-                hum_target = round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = float(shed_cfg.get("custom_air_quality_target") or 80.0)
-            light_lux_target = float(shed_cfg.get("custom_light_lux_target") or 25.0)
-        else:
-            is_advanced_mode = session.get("is_advanced_mode", False)
-            is_auto_mode = session.get("is_auto_mode", True)
-            stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
-            temp_target = session.get("temp_target") or round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
-            hum_target = session.get("humidity_target") or round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = session.get("air_quality_target", 80.0)
-            light_lux_target = session.get("light_lux_target", 25.0)
+        control = self._resolve_control(payload.shed_id, session)
+        is_advanced_mode = control["is_advanced_mode"]
+        is_auto_mode = control["is_auto_mode"]
+        temp_target = control["temp_target"]
+        hum_target = control["humidity_target"]
+        air_quality_target = control["air_quality_target"]
+        light_lux_target = control["light_lux_target"]
+        air_quality = payload.air_quality if payload.air_quality is not None else (0.0 if edge else 88.0)
+        light_lux = payload.light_lux if payload.light_lux is not None else (0.0 if edge else 22.0)
 
         current_act = self._normalize_actuators(session.get("actuators", ActuatorStates()))
 
@@ -244,12 +415,21 @@ class TelemetryService:
             is_advanced_mode=is_advanced_mode,
             manual_temp_target=temp_target,
             manual_hum_target=hum_target,
-            current_air_quality=payload.air_quality or 88.0,
-            current_light_lux=payload.light_lux or 22.0,
+            current_air_quality=air_quality_target if payload.air_quality is None else air_quality,
+            current_light_lux=light_lux_target if payload.light_lux is None else light_lux,
             air_quality_target=air_quality_target,
             light_lux_target=light_lux_target
         )
         next_actuators = self._normalize_actuators(next_actuators)
+        alert_status = status
+        if edge and payload.actuators is not None:
+            # The board has already decided from the same thresholds; its relays are the truth.
+            next_actuators = self._normalize_actuators(payload.actuators)
+            if is_auto_mode:
+                status, headline, subline = self._describe_edge_status(
+                    next_actuators, payload.metrics or {},
+                    temp=payload.temperature, hum=payload.humidity, air=air_quality, control=control,
+                ) or (status, headline, subline)
         active_act = next_actuators if is_auto_mode else current_act
         active_dict = self._actuators_to_dict(active_act)
 
@@ -258,8 +438,8 @@ class TelemetryService:
             "timestamp": payload.timestamp or datetime.now(timezone.utc),
             "indoor_temp": payload.temperature,
             "indoor_hum": payload.humidity,
-            "air_quality": payload.air_quality if payload.air_quality is not None else 88.0,
-            "light_lux": payload.light_lux if payload.light_lux is not None else 22.0,
+            "air_quality": air_quality,
+            "light_lux": light_lux,
             "outside_temp": payload.outside_temperature,
             "outside_hum": payload.outside_humidity,
             "cooler": active_dict["cooler"],
@@ -271,36 +451,52 @@ class TelemetryService:
             "mode": "AUTO" if is_auto_mode else "MANUAL"
         }
 
+        prev_dict = self._actuators_to_dict(current_act)
+        now_mono = time.monotonic()
+        session["latest_reading"] = dict(reading_record)
+        if edge:
+            session["edge_control"] = True
+            session["live"] = {"at": now_mono, "metrics": self._clean_metrics(payload.metrics)}
+            # None marks a sensor without a reading, which 0.0 could not.
+            session["latest_reading"].update(air_quality=payload.air_quality, light_lux=payload.light_lux)
+        session["latest_reading_at"] = now_mono
+
         # Persist reading to Firestore (Primary) & L1/PostgreSQL
-        self.history.append(reading_record)
-        try:
-            firestore_service.record_telemetry(payload.shed_id, reading_record)
-        except Exception as e:
-            logger.debug("Firestore telemetry record fallback: %s", e)
-        save_telemetry_reading(reading_record)
+        relays_switched = any(active_dict[k] != prev_dict[k] for k in ("cooler", "heater", "fan", "light"))
+        persist_due = now_mono - session.get("persisted_at", float("-inf")) >= TELEMETRY_PERSIST_SECONDS
+        if not edge or relays_switched or persist_due:
+            session["persisted_at"] = now_mono
+            self.history.append(reading_record)
+            try:
+                firestore_service.record_telemetry(payload.shed_id, reading_record)
+            except Exception as e:
+                logger.debug("Firestore telemetry record fallback: %s", e)
+            save_telemetry_reading(reading_record)
 
         # Update device heartbeat & sequence tracking if device_id supplied
-        if payload.device_id:
+        # (boards on the WebSocket already had theirs updated by the IoT router)
+        if payload.device_id and not edge:
             try:
                 update_device_heartbeat(payload.device_id, payload.sequence_number)
             except Exception:
                 pass
 
-        prev_dict = self._actuators_to_dict(current_act)
         session["actuators"] = active_act
         session["photoperiod_mode"] = photo_mode
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
         if is_auto_mode and active_dict != prev_dict:
             try:
-                firestore_service.update_shed_actuators(
-                    payload.shed_id,
-                    {
-                        "actuators": active_dict,
-                        "is_auto_mode": True,
-                        "temp_target": temp_target,
-                        "humidity_target": hum_target,
-                    },
-                )
+                auto_state = {
+                    "actuators": active_dict,
+                    "is_auto_mode": True,
+                    "temp_target": temp_target,
+                    "humidity_target": hum_target,
+                }
+                if edge:
+                    # The board did this itself; the Firestore watcher must not send it back.
+                    from app.services.iot_push_hub import iot_push_hub
+                    iot_push_hub.mark_shed_cloud_state(payload.shed_id, auto_state)
+                firestore_service.update_shed_actuators(payload.shed_id, auto_state)
             except Exception as e:
                 logger.debug("Firestore auto actuator sync notice: %s", e)
 
@@ -315,7 +511,7 @@ class TelemetryService:
         temp_deviation = abs(payload.temperature - temp_target)
 
         is_temp_varying = (
-            status in ["TOO_WARM", "TOO_COOL", "CRITICAL", "WARNING", "ALERT"]
+            alert_status in ["TOO_WARM", "TOO_COOL", "CRITICAL", "WARNING", "ALERT"]
             or payload.temperature > target_temp_max
             or payload.temperature < target_temp_min
             or payload.temperature >= 32.0
@@ -396,8 +592,8 @@ class TelemetryService:
             stage_name=stage_name,
             indoor_temp=payload.temperature,
             indoor_humidity=payload.humidity,
-            indoor_air_quality=payload.air_quality if payload.air_quality is not None else 88.0,
-            indoor_light_lux=payload.light_lux if payload.light_lux is not None else 22.0,
+            indoor_air_quality=air_quality,
+            indoor_light_lux=light_lux,
             outside_temp=payload.outside_temperature or 30.0,
             outside_humidity=payload.outside_humidity or 60.0,
             actuators=session["actuators"],
@@ -411,6 +607,8 @@ class TelemetryService:
             device_online=device_online,
             assignment_status=assignment_status,
             last_updated=datetime.now(timezone.utc),
+            metrics=self._live_metrics(session),
+            edge_control=bool(session.get("edge_control")),
         )
 
         # Broadcast real-time update to WebSocket clients
@@ -456,6 +654,7 @@ class TelemetryService:
             )
             session["actuators"] = next_actuators if is_auto_mode else current_act
             session["photoperiod_mode"] = photo_mode
+            session["latest_reading"] = None  # superseded by the rows saved below
 
             records.append({
                 "shed_id": item.shed_id,
@@ -534,36 +733,29 @@ class TelemetryService:
         session = self._hydrate_shed_from_firestore(shed_id)
         current_stage = session.get("current_stage") or user_stage or 3
 
-        shed_cfg = get_shed_settings(shed_id)
-        if shed_cfg:
-            is_advanced_mode = bool(shed_cfg.get("is_advanced_mode", False))
-            is_auto_mode = bool(shed_cfg.get("is_auto_mode", True))
-            custom_temp = shed_cfg.get("custom_temp_target")
-            custom_hum = shed_cfg.get("custom_hum_target")
-            if is_advanced_mode and custom_temp is not None:
-                temp_target = float(custom_temp)
-                hum_target = float(custom_hum or 75.0)
-            else:
-                stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
-                temp_target = round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
-                hum_target = round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = float(shed_cfg.get("custom_air_quality_target") or 80.0)
-            light_lux_target = float(shed_cfg.get("custom_light_lux_target") or 25.0)
-        else:
-            is_advanced_mode = session.get("is_advanced_mode", False)
-            is_auto_mode = session.get("is_auto_mode", True)
-            stage_defaults = STAGE_THRESHOLDS.get(current_stage, STAGE_THRESHOLDS[3])
-            temp_target = session.get("temp_target") or round((stage_defaults["temp_min"] + stage_defaults["temp_max"]) / 2.0, 1)
-            hum_target = session.get("humidity_target") or round((stage_defaults["hum_min"] + stage_defaults["hum_max"]) / 2.0, 1)
-            air_quality_target = session.get("air_quality_target", 80.0)
-            light_lux_target = session.get("light_lux_target", 25.0)
+        control = self._resolve_control(shed_id, session)
+        is_advanced_mode = control["is_advanced_mode"]
+        is_auto_mode = control["is_auto_mode"]
+        temp_target = control["temp_target"]
+        hum_target = control["humidity_target"]
+        air_quality_target = control["air_quality_target"]
+        light_lux_target = control["light_lux_target"]
 
-        latest_reading = get_latest_telemetry_reading_from_db(shed_id)
+        metrics = self._live_metrics(session)
+        edge = bool(session.get("edge_control")) and bool(metrics)
+        # The app polls every few seconds; a reading we just received needs no database query.
+        latest_reading = None
+        if time.monotonic() - session.get("latest_reading_at", float("-inf")) <= LIVE_REPORT_SECONDS:
+            latest_reading = session.get("latest_reading")
+        if not latest_reading:
+            latest_reading = get_latest_telemetry_reading_from_db(shed_id)
         if latest_reading:
             current_temp = float(latest_reading["indoor_temp"])
             current_hum = float(latest_reading["indoor_hum"])
-            current_air_quality = float(latest_reading.get("air_quality", 88.0))
-            current_light_lux = float(latest_reading.get("light_lux", 22.0))
+            air_reading = latest_reading.get("air_quality", 88.0)
+            lux_reading = latest_reading.get("light_lux", 22.0)
+            current_air_quality = float(air_reading or 0.0)
+            current_light_lux = float(lux_reading or 0.0)
             last_updated = latest_reading.get("timestamp") or datetime.now(timezone.utc)
             if isinstance(last_updated, str):
                 try:
@@ -593,11 +785,18 @@ class TelemetryService:
                 is_advanced_mode=is_advanced_mode,
                 manual_temp_target=temp_target,
                 manual_hum_target=hum_target,
-                current_air_quality=current_air_quality,
-                current_light_lux=current_light_lux,
+                current_air_quality=air_quality_target if air_reading is None else current_air_quality,
+                current_light_lux=light_lux_target if lux_reading is None else current_light_lux,
                 air_quality_target=air_quality_target,
                 light_lux_target=light_lux_target
             )
+            if edge:
+                next_actuators = actuators
+                if is_auto_mode or metrics.get("temp_hum_ok") is False:
+                    status, headline, subline = self._describe_edge_status(
+                        actuators, metrics,
+                        temp=current_temp, hum=current_hum, air=current_air_quality, control=control,
+                    ) or (status, headline, subline)
         else:
             current_temp = 0.0
             current_hum = 0.0
@@ -650,7 +849,9 @@ class TelemetryService:
             assigned_device_id=assigned_device_id,
             device_online=device_online,
             assignment_status=assignment_status,
-            last_updated=last_updated
+            last_updated=last_updated,
+            metrics=metrics,
+            edge_control=edge,
         )
 
     def _resolve_shed_device_summary(self, shed_id: str) -> tuple[Optional[str], bool, str]:
@@ -687,6 +888,13 @@ class TelemetryService:
             session["temp_target"] = float(data["temp_target"])
         if data.get("humidity_target") is not None:
             session["humidity_target"] = float(data["humidity_target"])
+        for key in ("air_quality_target", "light_lux_target"):
+            if data.get(key) is not None:
+                session[key] = float(data[key])
+        try:
+            self._adopt_cloud_settings(shed_id, data)
+        except Exception as e:
+            logger.debug("Cloud settings adoption notice: %s", e)
         session["updated_at"] = data.get("updated_at") or datetime.now(timezone.utc).isoformat()
 
     def _dispatch_shed_push_and_commands(
@@ -810,14 +1018,10 @@ class TelemetryService:
         except Exception as e:
             logger.warning("save_shed_settings error: %s", e)
 
+        # Simple mode follows the growth stage, whatever temperature the app sent along.
         cloud_state = {
             "actuators": actuator_snapshot,
-            "is_auto_mode": bool(is_auto),
-            "is_advanced_mode": bool(is_advanced_mode),
-            "temp_target": temp_target,
-            "humidity_target": hum_target,
-            "air_quality_target": session.get("air_quality_target", 80.0),
-            "light_lux_target": session.get("light_lux_target", 25.0),
+            **self._resolve_control(shed_id, session),
             "owner_farmer_id": owner_farmer_id,
         }
         if saved_cfg is not None:
@@ -929,9 +1133,8 @@ class TelemetryService:
 
         cloud_state = {
             "actuators": actuator_snapshot,
+            **self._resolve_control(shed_id, session),
             "is_auto_mode": False,
-            "temp_target": session.get("temp_target", 26.0),
-            "humidity_target": session.get("humidity_target", 75.0),
             "owner_farmer_id": owner_farmer_id,
         }
         if saved_cfg is not None:
@@ -1005,10 +1208,8 @@ class TelemetryService:
 
         return {
             "shed_id": shed_id,
-            "is_auto_mode": bool(session.get("is_auto_mode", True)),
+            **self._resolve_control(shed_id, session),
             **act_dict,
-            "temp_target": float(session.get("temp_target") if session.get("temp_target") is not None else 26.0),
-            "humidity_target": float(session.get("humidity_target") if session.get("humidity_target") is not None else 75.0),
             "updated_at": session.get("updated_at") or datetime.now(timezone.utc).isoformat(),
         }
 
@@ -1084,13 +1285,14 @@ class TelemetryService:
             session["updated_at"] = now_iso
 
         act_dict = self._actuators_to_dict(session.get("actuators", ActuatorStates()))
+        control = self._resolve_control(shed_id, session)
         cloud_ack_state = {
             "actuators": act_dict,
-            "is_auto_mode": bool(session.get("is_auto_mode", True)),
+            "is_auto_mode": control["is_auto_mode"],
             "hardware_applied_state": act_dict,
             "last_device_sync_at": now_iso,
-            "temp_target": session.get("temp_target", 26.0),
-            "humidity_target": session.get("humidity_target", 75.0),
+            "temp_target": control["temp_target"],
+            "humidity_target": control["humidity_target"],
         }
         try:
             from app.services.iot_push_hub import iot_push_hub
@@ -1141,9 +1343,18 @@ class TelemetryService:
         }
 
     def set_growth_stage(self, shed_id: str, stage: int) -> ShedOverview:
-        shed = self._get_or_create_shed(shed_id)
-        if 1 <= stage <= 5:
+        shed = self._hydrate_shed_from_firestore(shed_id)
+        if 1 <= stage <= 5 and stage != shed.get("current_stage"):
             shed["current_stage"] = stage
+            try:
+                from app.services.iot_push_hub import iot_push_hub
+                firestore_service.update_shed_actuators(shed_id, {"current_stage": stage})
+                # A new stage means new thresholds, and the board is the one that applies them.
+                iot_push_hub.push_shed_state_to_assigned_devices(
+                    shed_id, state=self.get_device_actuator_state(shed_id), source="growth_stage"
+                )
+            except Exception as e:
+                logger.debug("Growth stage sync notice: %s", e)
         return self.get_shed_overview(shed_id)
 
     def get_history(self, shed_id: str, limit: int = 50) -> List[Dict[str, Any]]:

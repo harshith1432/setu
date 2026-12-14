@@ -30,7 +30,7 @@ void main() {
     testWidgets('HomeScreen surfaces a "Set Up New Device" entry point while unassigned, and it navigates', (tester) async {
       final provider = SetuProvider();
       addTearDown(provider.dispose);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 50));
 
       await tester.pumpWidget(
         ChangeNotifierProvider<SetuProvider>.value(
@@ -63,7 +63,7 @@ void main() {
     testWidgets('HomeScreen hides the setup entry point once a device is assigned', (tester) async {
       final provider = SetuProvider();
       addTearDown(provider.dispose);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 50));
 
       provider.applyUserSession({
         'id': 'farmer_setup_test',

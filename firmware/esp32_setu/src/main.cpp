@@ -12,6 +12,7 @@
 #include <math.h>
 
 #include "config.h"
+#include "control_logic.h"
 
 #if defined(__has_include)
 #  if __has_include("secrets.h")
@@ -54,13 +55,18 @@ struct SensorReading {
     bool sht31Ok = false;
     bool dhtOk = false;
     bool bh1750Ok = false;
-    bool mq135Ok = false;
+    bool mqOk = false;       // warmed up and giving a signal
+    bool mqWarming = false;  // signal present, heater not yet at temperature
     bool ldrOk = false;
+    bool tempHumOk = false;  // temperature/humidity below are real and recent
+    bool lightOk = false;
     bool sensorsConnected = false;
-    float temperature = FALLBACK_TEMP_C;
-    float humidity = FALLBACK_HUMIDITY_PCT;
-    float airQuality = FALLBACK_AIR_QUALITY;
-    float lightLux = FALLBACK_LIGHT_LUX;
+    float temperature = 0.0f;
+    float humidity = 0.0f;
+    float airQuality = 0.0f;  // index, 100 = clean-air baseline
+    float lightLux = 0.0f;
+    float mqMv = 0.0f;        // voltage on the module's AO pin
+    float ldrMv = 0.0f;       // voltage on GPIO35
 };
 
 struct DeviceConfig {
@@ -102,7 +108,7 @@ static bool g_scanInProgress = false;
 static uint32_t g_lastScanTriggerMs = 0;
 static bool g_forceRescanRequested = false;
 
-static DHT g_dht(PIN_DHT22, DHT22);
+static DHT g_dht(PIN_DHT, DHT_SENSOR_TYPE);
 static Adafruit_SHT31 g_sht31 = Adafruit_SHT31();
 static BH1750 g_bh1750(0x23);
 
@@ -110,6 +116,20 @@ static bool g_sht31Init = false;
 static uint8_t g_sht31Addr = 0x44;
 static bool g_bh1750Init = false;
 static uint8_t g_bh1750Addr = 0x23;
+
+// Automatic control runs on this board, so it keeps working when Wi-Fi or the cloud is down.
+static setu::AutoController g_autoController;
+static setu::Targets g_targets = {DEFAULT_TEMP_TARGET_C, DEFAULT_HUMIDITY_TARGET, DEFAULT_AIR_TARGET, DEFAULT_LUX_TARGET};
+static bool g_autoMode = false;
+static bool g_autoSwitchedRelay = false;  // report the next telemetry early
+
+static uint8_t g_tempHumFailedPolls = DHT_MAX_FAILED_POLLS;  // nothing trusted until the first good read
+static float g_mqRs = 0.0f;        // smoothed gas sensor resistance ratio
+static float g_mqBaseline = 0.0f;  // the same ratio in clean air; 0 = not learned yet
+static float g_mqSavedBaseline = 0.0f;
+static uint32_t g_mqBaselineSavedMs = 0;
+static float g_ldrScale = 1.0f;
+static bool g_ldrSeen = false;     // an LDR has produced a signal at least once on this board
 
 static char g_serialBuf[SERIAL_LINE_MAX_LEN];
 static size_t g_serialLen = 0;
@@ -342,7 +362,7 @@ void initHardwarePins() {
     pinMode(PIN_STATUS_LED, OUTPUT);
     digitalWrite(PIN_STATUS_LED, LOW);
 
-    pinMode(PIN_MQ135_ADC, INPUT);
+    pinMode(PIN_MQ_ADC, INPUT);
     pinMode(PIN_LDR_ADC, INPUT);
     analogReadResolution(12);
 }
@@ -493,6 +513,14 @@ void loadConfigFromNvs() {
     String nvsKey   = g_prefs.getString("device_key", "");
     String nvsDevId = g_prefs.getString("device_id", "");
     g_cfg.relayActiveLow = g_prefs.getBool("active_low", false);
+    g_autoMode = g_prefs.getBool("auto_on", false);
+    g_targets.temperature = g_prefs.getFloat("t_temp", DEFAULT_TEMP_TARGET_C);
+    g_targets.humidity = g_prefs.getFloat("t_hum", DEFAULT_HUMIDITY_TARGET);
+    g_targets.airQuality = g_prefs.getFloat("t_air", DEFAULT_AIR_TARGET);
+    g_targets.lightLux = g_prefs.getFloat("t_lux", DEFAULT_LUX_TARGET);
+    g_mqBaseline = g_mqSavedBaseline = g_prefs.getFloat("mq_r0", 0.0f);
+    g_ldrScale = g_prefs.getFloat("ldr_k", 1.0f);
+    g_ldrSeen = g_prefs.getBool("ldr_seen", false);
     g_prefs.end();
 
     g_cfg.wifiSsid = !isPlaceholderValue(nvsSsid) ? nvsSsid : String(SETU_WIFI_SSID);
@@ -519,6 +547,8 @@ void loadConfigFromNvs() {
     g_cfg.deviceIdOverride = nvsDevId;
 
     // Cloud remains authoritative on boot after any power cut: start unassigned & OFF.
+    // Automatic mode is the exception: it resumes from the saved thresholds, so the shed
+    // stays controlled while the internet is down. Unassigning the board clears it.
     g_assigned = false;
     g_assignedFarmerId = "";
 }
@@ -533,6 +563,49 @@ void saveBoolPref(const char* key, bool value) {
     g_prefs.begin(NVS_NAMESPACE, false);
     g_prefs.putBool(key, value);
     g_prefs.end();
+}
+
+void saveFloatPref(const char* key, float value) {
+    g_prefs.begin(NVS_NAMESPACE, false);
+    g_prefs.putFloat(key, value);
+    g_prefs.end();
+}
+
+// Applies and saves mode + thresholds. Flash is only written when something changed.
+void setControlConfig(bool autoMode, const setu::Targets& targets) {
+    const bool modeChanged = autoMode != g_autoMode;
+    const bool targetsChanged = targets.temperature != g_targets.temperature ||
+                                targets.humidity != g_targets.humidity ||
+                                targets.airQuality != g_targets.airQuality ||
+                                targets.lightLux != g_targets.lightLux;
+    if (!modeChanged && !targetsChanged) {
+        return;
+    }
+    g_autoMode = autoMode;
+    g_targets = targets;
+    g_autoController.reset();
+
+    g_prefs.begin(NVS_NAMESPACE, false);
+    if (modeChanged) {
+        g_prefs.putBool("auto_on", autoMode);
+    }
+    if (targetsChanged) {
+        g_prefs.putFloat("t_temp", targets.temperature);
+        g_prefs.putFloat("t_hum", targets.humidity);
+        g_prefs.putFloat("t_air", targets.airQuality);
+        g_prefs.putFloat("t_lux", targets.lightLux);
+    }
+    g_prefs.end();
+    Serial.printf("# [AUTO] mode=%s | temp=%.1fC hum=%.0f%% air=%.0f%% light=%.0f lux\n",
+                  autoMode ? "AUTO" : "MANUAL", targets.temperature, targets.humidity,
+                  targets.airQuality, targets.lightLux);
+}
+
+// Someone switched an output by hand: stop the self-test and stop automatic control,
+// otherwise the next sensor poll would undo the command.
+void beginManualCommand() {
+    g_testStep = 0;
+    setControlConfig(false, g_targets);
 }
 
 void persistAssignmentHints(const String& farmerId, const String& shedId) {
@@ -551,6 +624,7 @@ void clearCloudAssignment(const char* sourceTag, const char* logLine) {
     g_assignedFarmerId = "";
     g_cfg.shedId = "";
     persistAssignmentHints("", "");
+    setControlConfig(false, g_targets);
 
     ActuatorState offState;
     applyActuatorState(offState, sourceTag);
@@ -568,13 +642,28 @@ bool i2cDevicePresent(uint8_t addr) {
     return Wire.endTransmission() == 0;
 }
 
-uint16_t readAdcAveraged(uint8_t pin, uint8_t samples = 8) {
+float readAdcMilliVolts(uint8_t pin, uint8_t samples = 16) {
     uint32_t sum = 0;
     for (uint8_t i = 0; i < samples; ++i) {
-        sum += analogRead(pin);
+        sum += analogReadMilliVolts(pin);
         delayMicroseconds(150);
     }
-    return static_cast<uint16_t>(sum / samples);
+    return static_cast<float>(sum) / samples;
+}
+
+// Clean air often leaves only ~0.1-0.4 V on the MQ output, where the ESP32's default
+// ADC range is blind. Weak signals are read again on the sensitive 0 dB range.
+// Returns the voltage on GPIO34, or 0 when nothing is connected.
+float readMqMilliVolts() {
+    const float wide = readAdcMilliVolts(PIN_MQ_ADC);
+    if (wide >= MQ_LOW_RANGE_MV) {
+        return wide;
+    }
+    analogSetAttenuation(ADC_0db);
+    const bool signal = analogRead(PIN_MQ_ADC) > 2;
+    const float fine = readAdcMilliVolts(PIN_MQ_ADC);
+    analogSetAttenuation(ADC_11db);
+    return signal ? fine : 0.0f;
 }
 
 void initSensors() {
@@ -599,22 +688,19 @@ void initSensors() {
     }
 }
 
-void pollSensors() {
-    SensorReading next;
+void pollTemperatureHumidity(SensorReading& next) {
+    float t = NAN;
+    float h = NAN;
 
-    // 1. SHT31 (I2C)
+    // 1. SHT31 (I2C), if one is fitted
     if (i2cDevicePresent(g_sht31Addr)) {
         if (!g_sht31Init) {
             g_sht31Init = g_sht31.begin(g_sht31Addr);
         }
         if (g_sht31Init) {
-            float t = g_sht31.readTemperature();
-            float h = g_sht31.readHumidity();
-            if (!isnan(t) && !isnan(h) && t >= -10.0f && t <= 80.0f && h >= 0.0f && h <= 100.0f) {
-                next.sht31Ok = true;
-                next.temperature = constrain(t, 0.0f, 60.0f);
-                next.humidity = constrain(h, 0.0f, 100.0f);
-            }
+            t = g_sht31.readTemperature();
+            h = g_sht31.readHumidity();
+            next.sht31Ok = !isnan(t) && !isnan(h) && t >= -10.0f && t <= 80.0f && h >= 0.0f && h <= 100.0f;
         }
     } else if (i2cDevicePresent(0x44)) {
         g_sht31Addr = 0x44;
@@ -623,18 +709,66 @@ void pollSensors() {
         g_sht31Init = false;
     }
 
-    // 2. DHT22 (GPIO 4) fallback if SHT31 absent
-    float dhtT = g_dht.readTemperature();
-    float dhtH = g_dht.readHumidity();
-    if (!isnan(dhtT) && !isnan(dhtH) && dhtT >= -10.0f && dhtT <= 80.0f && dhtH >= 0.0f && dhtH <= 100.0f) {
-        next.dhtOk = true;
-        if (!next.sht31Ok) {
-            next.temperature = constrain(dhtT, 0.0f, 60.0f);
-            next.humidity = constrain(dhtH, 0.0f, 100.0f);
-        }
+    // 2. DHT11 (GPIO 4). A data wire stuck LOW passes the checksum as 0 C / 0 %, so reject that.
+    if (!next.sht31Ok) {
+        t = g_dht.readTemperature();
+        h = g_dht.readHumidity();
+        next.dhtOk = !isnan(t) && !isnan(h) && t >= -10.0f && t <= 80.0f && h > 0.0f && h <= 100.0f;
     }
 
-    // 3. BH1750 (I2C) light lux
+    if (next.sht31Ok || next.dhtOk) {
+        g_tempHumFailedPolls = 0;
+        next.temperature = constrain(t, 0.0f, 60.0f);
+        next.humidity = constrain(h, 0.0f, 100.0f);
+    } else if (g_tempHumFailedPolls < DHT_MAX_FAILED_POLLS) {
+        // DHT11 drops the odd reading. Hold the last good one for a few seconds.
+        g_tempHumFailedPolls++;
+        next.temperature = g_sensors.temperature;
+        next.humidity = g_sensors.humidity;
+    }
+    next.tempHumOk = g_tempHumFailedPolls < DHT_MAX_FAILED_POLLS;
+}
+
+// MQ sensors differ widely from part to part, so air quality is measured against this
+// sensor's own clean-air level. Cleaner air than ever seen raises the baseline quickly;
+// it also sinks very slowly (about 5 % a day) to follow ageing.
+void pollAirQuality(SensorReading& next) {
+    const float pinMv = readMqMilliVolts();
+    if (pinMv <= 0.0f) {
+        g_mqRs = 0.0f;
+        return;
+    }
+    next.mqMv = pinMv * MQ_DIVIDER_RATIO;
+    const float rs = setu::mqResistanceRatio(next.mqMv, MQ_SUPPLY_MV);
+    g_mqRs = g_mqRs > 0.0f ? g_mqRs + (rs - g_mqRs) * 0.3f : rs;
+
+    static bool s_warm = false;  // latched, so a millis() rollover does not restart the warm-up
+    s_warm = s_warm || millis() >= MQ_WARMUP_MS;
+    if (!s_warm) {
+        next.mqWarming = true;
+        return;
+    }
+
+    if (g_mqBaseline <= 0.0f) {
+        g_mqBaseline = g_mqRs;
+    } else if (g_mqRs > g_mqBaseline) {
+        g_mqBaseline += (g_mqRs - g_mqBaseline) * 0.05f;
+    } else {
+        g_mqBaseline *= 1.0f - 0.0000015f;
+    }
+    const bool firstSave = g_mqSavedBaseline <= 0.0f;
+    const bool drifted = fabsf(g_mqBaseline - g_mqSavedBaseline) > g_mqSavedBaseline * 0.05f;
+    if (firstSave || (drifted && millis() - g_mqBaselineSavedMs >= MQ_BASELINE_SAVE_MS)) {
+        g_mqSavedBaseline = g_mqBaseline;
+        g_mqBaselineSavedMs = millis();
+        saveFloatPref("mq_r0", g_mqBaseline);
+    }
+    next.airQuality = setu::airQualityIndex(g_mqRs, g_mqBaseline);
+    next.mqOk = true;
+}
+
+void pollLight(SensorReading& next) {
+    // BH1750 (I2C) is a calibrated lux meter; use it when one is fitted.
     if (i2cDevicePresent(g_bh1750Addr)) {
         if (!g_bh1750Init) {
             g_bh1750Init = g_bh1750.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, g_bh1750Addr, &Wire);
@@ -643,29 +777,106 @@ void pollSensors() {
             float lux = g_bh1750.readLightLevel();
             if (!isnan(lux) && lux >= 0.0f) {
                 next.bh1750Ok = true;
-                next.lightLux = constrain(lux, 0.0f, 500.0f);
+                next.lightLux = constrain(lux, 0.0f, MAX_LUX);
             }
         }
     } else {
         g_bh1750Init = false;
     }
 
-    // 4. Analog MQ-135 (GPIO 34) & LDR (GPIO 35)
-    uint16_t mqRaw = readAdcAveraged(PIN_MQ135_ADC);
-    if ((next.sht31Ok || next.dhtOk || next.bh1750Ok) && mqRaw >= 200 && mqRaw <= 3950) {
-        next.mq135Ok = true;
-        float aqi = 100.0f - ((static_cast<float>(mqRaw) - 350.0f) / (3600.0f - 350.0f)) * 100.0f;
-        next.airQuality = constrain(aqi, 0.0f, 100.0f);
+    // LDR on GPIO 35. Complete darkness reads 0, exactly like a missing sensor, so the
+    // board remembers whether it has ever seen one.
+    next.ldrMv = analogRead(PIN_LDR_ADC) > 0 ? readAdcMilliVolts(PIN_LDR_ADC) : 0.0f;
+    if (!g_ldrSeen && next.ldrMv >= 200.0f) {
+        g_ldrSeen = true;
+        saveBoolPref("ldr_seen", true);
     }
-
-    uint16_t ldrRaw = readAdcAveraged(PIN_LDR_ADC);
-    if (!next.bh1750Ok && (next.sht31Ok || next.dhtOk) && ldrRaw >= 150 && ldrRaw <= 3950) {
-        next.ldrOk = true;
-        next.lightLux = constrain((static_cast<float>(ldrRaw) / 4095.0f) * 500.0f, 0.0f, 500.0f);
+    next.ldrOk = g_ldrSeen;
+    if (!next.bh1750Ok && next.ldrOk) {
+        next.lightLux = setu::ldrLux(next.ldrMv, LDR_SUPPLY_MV, LDR_PULLDOWN_OHM, LDR_R10_OHM,
+                                     LDR_GAMMA, g_ldrScale, MAX_LUX);
     }
+    next.lightOk = next.bh1750Ok || next.ldrOk;
+}
 
-    next.sensorsConnected = next.sht31Ok || next.dhtOk || next.bh1750Ok;
+void pollSensors() {
+    SensorReading next;
+    pollTemperatureHumidity(next);
+    pollAirQuality(next);
+    pollLight(next);
+    next.sensorsConnected = next.tempHumOk || next.mqOk || next.mqWarming || next.lightOk;
     g_sensors = next;
+}
+
+// ============================================================================
+// Automatic Threshold Control (rules live in control_logic.h)
+// ============================================================================
+
+void runAutoControl() {
+    if (!g_autoMode || g_testStep > 0) {
+        return;
+    }
+    setu::ControlInputs in;
+    in.tempHumOk = g_sensors.tempHumOk;
+    in.temperature = g_sensors.temperature;
+    in.humidity = g_sensors.humidity;
+    in.airOk = g_sensors.mqOk;
+    in.airQuality = g_sensors.airQuality;
+    in.lightOk = g_sensors.lightOk;
+    in.lightLux = g_sensors.lightLux;
+
+    setu::Outputs now;
+    now.cooler = g_actuators.cooler;
+    now.fan = g_actuators.fan;
+    now.heater = g_actuators.heater;
+    now.lightBrightness = g_actuators.lightBrightness;
+
+    const setu::Outputs out = g_autoController.update(in, g_targets, now, millis());
+    const bool relayChanged = out.cooler != now.cooler || out.fan != now.fan || out.heater != now.heater ||
+                              (out.lightBrightness > 0) != (now.lightBrightness > 0);
+    if (!relayChanged && out.lightBrightness == now.lightBrightness) {
+        return;
+    }
+
+    ActuatorState next;
+    next.cooler = out.cooler;
+    next.fan = out.fan;
+    next.heater = out.heater;
+    next.light = out.lightBrightness > 0;
+    next.lightBrightness = out.lightBrightness;
+    applyActuatorState(next, "auto");
+
+    if (relayChanged) {
+        g_autoSwitchedRelay = true;
+        Serial.printf("# [AUTO] T=%.1fC H=%.0f%% air=%.0f%% lux=%.0f -> cooler+pump=%d fan=%d heater=%d light=%d%%\n",
+                      g_sensors.temperature, g_sensors.humidity, g_sensors.airQuality, g_sensors.lightLux,
+                      out.cooler ? 1 : 0, out.fan ? 1 : 0, out.heater ? 1 : 0, out.lightBrightness);
+    }
+}
+
+float readTarget(JsonVariantConst value, float lo, float hi, float current) {
+    return value.is<float>() ? constrain(value.as<float>(), lo, hi) : current;
+}
+
+// Shared by every JSON message that carries desired state (cloud sync, cloud command, USB).
+// In automatic mode the thresholds count and the board decides the outputs itself;
+// in manual mode the listed actuators are applied as they are.
+void applyDesiredState(JsonObjectConst msg, const char* sourceTag, bool* outInterlock) {
+    g_testStep = 0;
+    setu::Targets targets = g_targets;
+    targets.temperature = readTarget(msg["temp_target"], 10.0f, 45.0f, targets.temperature);
+    targets.humidity = readTarget(msg["humidity_target"], 20.0f, 100.0f, targets.humidity);
+    targets.airQuality = readTarget(msg["air_quality_target"], 0.0f, 100.0f, targets.airQuality);
+    targets.lightLux = readTarget(msg["light_lux_target"], 0.0f, MAX_LUX, targets.lightLux);
+    setControlConfig(msg["is_auto_mode"] | false, targets);
+
+    if (g_autoMode) {
+        triggerLedPulse(90);
+        runAutoControl();
+        return;
+    }
+    JsonObjectConst src = msg["actuators"].is<JsonObjectConst>() ? msg["actuators"].as<JsonObjectConst>() : msg;
+    applyActuatorState(extractActuatorStateFromJson(src, g_actuators), sourceTag, outInterlock);
 }
 
 // ============================================================================
@@ -679,6 +890,57 @@ void populateActuatorsJson(JsonObject obj) {
     obj["heater"] = g_actuators.heater;
     obj["light"] = g_actuators.light;
     obj["light_brightness"] = g_actuators.lightBrightness;
+}
+
+float round1(float v) {
+    return roundf(v * 10.0f) / 10.0f;
+}
+
+// Readings that are not real right now are left out instead of being sent as made-up numbers.
+void populateReadingsJson(JsonObject obj) {
+    if (g_sensors.tempHumOk) {
+        obj["temperature"] = round1(g_sensors.temperature);
+        obj["humidity"] = round1(g_sensors.humidity);
+    }
+    if (g_sensors.mqOk) {
+        obj["air_quality"] = round1(g_sensors.airQuality);
+    }
+    if (g_sensors.lightOk) {
+        obj["light_lux"] = round1(g_sensors.lightLux);
+    }
+}
+
+void populateControlJson(JsonObject obj) {
+    obj["edge_control"] = true;
+    obj["is_auto_mode"] = g_autoMode;
+    obj["temp_target"] = g_targets.temperature;
+    obj["humidity_target"] = g_targets.humidity;
+    obj["air_quality_target"] = g_targets.airQuality;
+    obj["light_lux_target"] = g_targets.lightLux;
+}
+
+// Sensor health plus everything that can be derived from the raw readings.
+void populateMetricsJson(JsonObject obj) {
+    obj["temp_hum_ok"] = g_sensors.tempHumOk;
+    obj["air_ok"] = g_sensors.mqOk;
+    obj["air_warming_up"] = g_sensors.mqWarming;
+    obj["light_ok"] = g_sensors.lightOk;
+    if (g_sensors.tempHumOk) {
+        const float t = g_sensors.temperature;
+        const float h = g_sensors.humidity;
+        obj["heat_index_c"] = round1(setu::heatIndexC(t, h));
+        obj["dew_point_c"] = round1(setu::dewPointC(t, h));
+        obj["vpd_kpa"] = roundf(setu::vpdKpa(t, h) * 100.0f) / 100.0f;
+        obj["absolute_humidity_gm3"] = round1(setu::absoluteHumidityGm3(t, h));
+    }
+    if (g_sensors.mqMv > 0.0f) {
+        obj["gas_sensor_mv"] = roundf(g_sensors.mqMv);
+    }
+    if (g_sensors.lightOk) {
+        obj["light_level_pct"] = roundf(constrain(g_sensors.ldrMv / LDR_SUPPLY_MV, 0.0f, 1.0f) * 100.0f);
+    }
+    obj["wifi_rssi_dbm"] = WiFi.RSSI();
+    obj["uptime_s"] = millis() / 1000;
 }
 
 void emitAck(const char* cmdName, bool ok, bool interlockTriggered, const char* message = nullptr, const char* cmdId = nullptr) {
@@ -716,12 +978,11 @@ void emitSerialTelemetry() {
     doc["dht_ok"] = g_sensors.dhtOk;
     doc["sht31_ok"] = g_sensors.sht31Ok;
     doc["bh1750_ok"] = g_sensors.bh1750Ok;
-    doc["mq135_ok"] = g_sensors.mq135Ok;
+    doc["mq135_ok"] = g_sensors.mqOk;
     doc["ldr_ok"] = g_sensors.ldrOk;
-    doc["temperature"] = roundf(g_sensors.temperature * 10.0f) / 10.0f;
-    doc["humidity"] = roundf(g_sensors.humidity * 10.0f) / 10.0f;
-    doc["air_quality"] = roundf(g_sensors.airQuality * 10.0f) / 10.0f;
-    doc["light_lux"] = roundf(g_sensors.lightLux * 10.0f) / 10.0f;
+    populateReadingsJson(doc.as<JsonObject>());
+    populateControlJson(doc.as<JsonObject>());
+    populateMetricsJson(doc["metrics"].to<JsonObject>());
     doc["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
     doc["ws_connected"] = g_wsConnected;
     doc["relay_active_low"] = g_cfg.relayActiveLow;
@@ -743,7 +1004,13 @@ void printHelp() {
     Serial.println(F("# === Setu ESP32 Hardware Controller (115200 baud) ==="));
     Serial.printf("# Device ID: %s | MAC: %s\n", buildDeviceId().c_str(), g_hardwareMac.c_str());
     Serial.println(F("# Outputs: Cooler=GPIO26 + Motor=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightPWM=GPIO33 (single-pin, 0%=off)"));
-    Serial.println(F("# Sensors: DHT22=GPIO4 | I2C(SHT31/BH1750)=SDA21/SCL22 | MQ135=GPIO34 | LDR=GPIO35 | LED=GPIO2"));
+    Serial.println(F("# Sensors: DHT11=GPIO4 | MQ gas AO=GPIO34 (via 10k/20k divider) | LDR=GPIO35 | optional I2C=SDA21/SCL22 | LED=GPIO2"));
+    Serial.println(F("# Automatic control (thresholds normally come from the app; manual commands switch it off):"));
+    Serial.println(F("#   AUTO ON | AUTO OFF            (Board switches outputs itself from the sensors)"));
+    Serial.println(F("#   SET_TEMP <C> | SET_HUM <%>    (Thresholds, saved in NVS)"));
+    Serial.println(F("#   SET_AIR <0-100> | SET_LUX <lux>"));
+    Serial.println(F("#   CAL_AIR                       (In clean air after warm-up: make this reading 100%)"));
+    Serial.println(F("#   CAL_LUX <lux>                 (Match the LDR to a lux meter reading)"));
     Serial.println(F("# Human Commands:"));
     Serial.println(F("#   COOLER ON | COOLER OFF        (Controls GPIO 26 + GPIO 19 together; turns Heater OFF)"));
     Serial.println(F("#   FAN ON | FAN OFF              (Controls GPIO 27)"));
@@ -790,19 +1057,18 @@ void printStatus() {
         g_actuators.light ? 1 : 0,
         g_actuators.lightBrightness
     );
-    Serial.printf(
-        "# SENSORS | connected=%d (sht31=%d dht22=%d bh1750=%d mq135=%d ldr=%d) | T=%.1fC H=%.1f%% AQI=%.1f%% Lux=%.1f\n",
-        g_sensors.sensorsConnected ? 1 : 0,
-        g_sensors.sht31Ok ? 1 : 0,
-        g_sensors.dhtOk ? 1 : 0,
-        g_sensors.bh1750Ok ? 1 : 0,
-        g_sensors.mq135Ok ? 1 : 0,
-        g_sensors.ldrOk ? 1 : 0,
-        g_sensors.temperature,
-        g_sensors.humidity,
-        g_sensors.airQuality,
-        g_sensors.lightLux
-    );
+    Serial.printf("# AUTO    | %s | temp=%.1fC hum=%.0f%% air=%.0f%% light=%.0f lux\n",
+                  g_autoMode ? "ON" : "OFF", g_targets.temperature, g_targets.humidity,
+                  g_targets.airQuality, g_targets.lightLux);
+    Serial.printf("# DHT11   | %s | T=%.1fC H=%.0f%%\n",
+                  g_sensors.tempHumOk ? "OK" : "NO DATA - check S->GPIO4, middle->3V3, minus->GND",
+                  g_sensors.temperature, g_sensors.humidity);
+    Serial.printf("# MQ GAS  | %s | air=%.0f%% AO=%.0f mV\n",
+                  g_sensors.mqOk ? "OK" : (g_sensors.mqWarming ? "WARMING UP (3 min)" : "NO SIGNAL - check AO->divider->GPIO34 and 5V"),
+                  g_sensors.airQuality, g_sensors.mqMv);
+    Serial.printf("# LIGHT   | %s | %.0f lux, GPIO35=%.0f mV\n",
+                  g_sensors.lightOk ? "OK" : "NOT SEEN YET - shine a light on the LDR once, or check GPIO35",
+                  g_sensors.lightLux, g_sensors.ldrMv);
     emitSerialTelemetry();
 }
 
@@ -864,17 +1130,11 @@ void handleJsonCommand(const char* line) {
     cmd.toUpperCase();
 
     if (cmd == "SET_STATE") {
-        g_testStep = 0;
-        JsonObject src = doc["actuators"].is<JsonObject>()
-            ? doc["actuators"].as<JsonObject>()
-            : doc.as<JsonObject>();
-
-        ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
         bool interlock = false;
-        applyActuatorState(next, "serial_json", &interlock);
+        applyDesiredState(doc.as<JsonObjectConst>(), "serial_json", &interlock);
         emitAck("SET_STATE", true, interlock, nullptr, cmdId);
     } else if (cmd == "SET_ACTUATOR") {
-        g_testStep = 0;
+        beginManualCommand();
         String actuator = doc["actuator"] | "";
         bool state = doc["state"] | false;
         bool hasVal = doc["value"].is<int>() || doc["value"].is<float>();
@@ -887,7 +1147,7 @@ void handleJsonCommand(const char* line) {
         emitSerialTelemetry();
         emitAck("GET_STATE", true, false, nullptr, cmdId);
     } else if (cmd == "ALL_OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         ActuatorState offState;
         applyActuatorState(offState, "serial_json");
         emitAck("ALL_OFF", true, false, nullptr, cmdId);
@@ -934,39 +1194,39 @@ void handleTextCommand(const String& rawLine) {
 
     bool interlock = false;
     if (upper == "COOLER ON") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("cooler", true, 0, false, "serial_cli", &interlock);
         emitAck("COOLER_ON", true, interlock);
     } else if (upper == "COOLER OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("cooler", false, 0, false, "serial_cli", &interlock);
         emitAck("COOLER_OFF", true, interlock);
     } else if (upper == "FAN ON") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("fan", true, 0, false, "serial_cli", &interlock);
         emitAck("FAN_ON", true, interlock);
     } else if (upper == "FAN OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("fan", false, 0, false, "serial_cli", &interlock);
         emitAck("FAN_OFF", true, interlock);
     } else if (upper == "HEATER ON") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("heater", true, 0, false, "serial_cli", &interlock);
         emitAck("HEATER_ON", true, interlock);
     } else if (upper == "HEATER OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("heater", false, 0, false, "serial_cli", &interlock);
         emitAck("HEATER_OFF", true, interlock);
     } else if (upper == "LIGHT ON") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("light", true, 0, false, "serial_cli", &interlock);
         emitAck("LIGHT_ON", true, interlock);
     } else if (upper == "LIGHT OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         setSingleActuator("light", false, 0, false, "serial_cli", &interlock);
         emitAck("LIGHT_OFF", true, interlock);
     } else if (upper.startsWith("LIGHT ")) {
-        g_testStep = 0;
+        beginManualCommand();
         String arg = upper.substring(6);
         arg.trim();
         bool isDigits = arg.length() > 0;
@@ -981,10 +1241,54 @@ void handleTextCommand(const String& rawLine) {
             emitAck("LIGHT", false, false, "usage: LIGHT <0-100|ON|OFF>");
         }
     } else if (upper == "ALL OFF") {
-        g_testStep = 0;
+        beginManualCommand();
         ActuatorState offState;
         applyActuatorState(offState, "serial_cli");
         emitAck("ALL_OFF", true, false);
+    } else if (upper == "AUTO ON" || upper == "AUTO OFF") {
+        g_testStep = 0;
+        setControlConfig(upper == "AUTO ON", g_targets);
+        runAutoControl();
+        emitAck("AUTO", true, false);
+    } else if (upper.startsWith("SET_TEMP ") || upper.startsWith("SET_HUM ") ||
+               upper.startsWith("SET_AIR ") || upper.startsWith("SET_LUX ")) {
+        const int space = upper.indexOf(' ');
+        const String name = upper.substring(0, space);
+        const float value = upper.substring(space + 1).toFloat();
+        setu::Targets targets = g_targets;
+        bool ok = true;
+        if (name == "SET_TEMP" && value >= 10.0f && value <= 45.0f) {
+            targets.temperature = value;
+        } else if (name == "SET_HUM" && value >= 20.0f && value <= 100.0f) {
+            targets.humidity = value;
+        } else if (name == "SET_AIR" && value > 0.0f && value <= 100.0f) {
+            targets.airQuality = value;
+        } else if (name == "SET_LUX" && value > 0.0f && value <= MAX_LUX) {
+            targets.lightLux = value;
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            setControlConfig(g_autoMode, targets);
+            runAutoControl();
+        }
+        emitAck(name.c_str(), ok, false, ok ? nullptr : "value_out_of_range");
+    } else if (upper == "CAL_AIR") {
+        if (g_sensors.mqOk) {
+            g_mqBaseline = g_mqSavedBaseline = g_mqRs;
+            saveFloatPref("mq_r0", g_mqBaseline);
+        }
+        emitAck("CAL_AIR", g_sensors.mqOk, false, g_sensors.mqOk ? nullptr : "gas_sensor_not_ready");
+    } else if (upper.startsWith("CAL_LUX ")) {
+        const float actual = upper.substring(8).toFloat();
+        const float measured = setu::ldrLux(g_sensors.ldrMv, LDR_SUPPLY_MV, LDR_PULLDOWN_OHM, LDR_R10_OHM,
+                                            LDR_GAMMA, 1.0f, 100000.0f);
+        const bool ok = g_sensors.ldrOk && actual > 0.0f && measured > 0.1f;
+        if (ok) {
+            g_ldrScale = actual / measured;
+            saveFloatPref("ldr_k", g_ldrScale);
+        }
+        emitAck("CAL_LUX", ok, false, ok ? nullptr : "need_light_on_ldr_and_value_above_0");
     } else if (upper == "STATUS") {
         printStatus();
     } else if (upper == "TEST") {
@@ -1577,6 +1881,7 @@ void sendWsOnlinePacket() {
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["ip_address"] = WiFi.localIP().toString();
     doc["device_key"] = g_cfg.deviceKey;
+    doc["edge_control"] = true;  // this firmware applies the thresholds itself
 
     String out;
     serializeJson(doc, out);
@@ -1618,6 +1923,7 @@ void sendWsAck(
     if (errorMessage != nullptr && errorMessage[0] != '\0') {
         doc["error_message"] = errorMessage;
     }
+    doc["edge_control"] = true;
     JsonObject act = doc["actuators"].to<JsonObject>();
     populateActuatorsJson(act);
 
@@ -1653,18 +1959,14 @@ void applyCloudSyncOrAssignment(const JsonDocument& doc, const char* msgType, co
     g_cfg.shedId = shedId;
     persistAssignmentHints(farmerId, shedId);
 
-    g_testStep = 0;
-    JsonObjectConst src = doc["actuators"].is<JsonObjectConst>()
-        ? doc["actuators"].as<JsonObjectConst>()
-        : doc.as<JsonObjectConst>();
-    ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
     bool interlock = false;
-    applyActuatorState(next, "cloud_sync", &interlock);
+    applyDesiredState(doc.as<JsonObjectConst>(), "cloud_sync", &interlock);
 
-    Serial.printf("# [CLOUD] %s -> farmer=%s shed=%s (cooler=%d fan=%d heater=%d light=%d pwm=%d%%)\n",
+    Serial.printf("# [CLOUD] %s -> farmer=%s shed=%s mode=%s (cooler=%d fan=%d heater=%d light=%d pwm=%d%%)\n",
                   msgType,
                   g_assignedFarmerId.c_str(),
                   g_cfg.shedId.length() > 0 ? g_cfg.shedId.c_str() : "-",
+                  g_autoMode ? "AUTO" : "MANUAL",
                   g_actuators.cooler ? 1 : 0,
                   g_actuators.fan ? 1 : 0,
                   g_actuators.heater ? 1 : 0,
@@ -1730,17 +2032,13 @@ void handleWsTextMessage(const uint8_t* payload, size_t length) {
             return;
         }
 
-        g_testStep = 0;
         if (msgType == "SET_STATE") {
-            JsonObjectConst src = doc["actuators"].is<JsonObjectConst>()
-                ? doc["actuators"].as<JsonObjectConst>()
-                : doc.as<JsonObjectConst>();
-            ActuatorState next = extractActuatorStateFromJson(src, g_actuators);
             bool interlock = false;
-            applyActuatorState(next, "cloud_ws", &interlock);
+            applyDesiredState(doc.as<JsonObjectConst>(), "cloud_ws", &interlock);
             sendWsAck(cmdId, "SET_STATE", true, "APPLIED", interlock);
             emitAck("WS_SET_STATE", true, interlock, nullptr, cmdId);
         } else if (msgType == "SET_ACTUATOR") {
+            beginManualCommand();
             String actuator = doc["actuator"] | "";
             bool state = doc["state"] | false;
             bool hasVal = doc["value"].is<int>() || doc["value"].is<float>();
@@ -1751,6 +2049,7 @@ void handleWsTextMessage(const uint8_t* payload, size_t length) {
             sendWsAck(cmdId, "SET_ACTUATOR", ok, ok ? "APPLIED" : "REJECTED", interlock, ok ? nullptr : "unknown_actuator");
             emitAck("WS_SET_ACTUATOR", ok, interlock, ok ? nullptr : "unknown_actuator", cmdId);
         } else {
+            beginManualCommand();
             ActuatorState offState;
             applyActuatorState(offState, "cloud_ws");
             sendWsAck(cmdId, "ALL_OFF", true, "APPLIED", false);
@@ -1925,19 +2224,23 @@ void maybeEmitWsTelemetry() {
         return;
     }
 
-    const float temp = constrain(roundf(g_sensors.temperature * 10.0f) / 10.0f, 0.0f, 60.0f);
-    const float hum  = constrain(roundf(g_sensors.humidity * 10.0f) / 10.0f, 0.0f, 100.0f);
-    const float aqi  = constrain(roundf(g_sensors.airQuality * 10.0f) / 10.0f, 0.0f, 100.0f);
-    const float lux  = constrain(roundf(g_sensors.lightLux * 10.0f) / 10.0f, 0.0f, 500.0f);
+    const float temp = g_sensors.tempHumOk ? g_sensors.temperature : NAN;
+    const float hum  = g_sensors.tempHumOk ? g_sensors.humidity : NAN;
+    const float aqi  = g_sensors.mqOk ? g_sensors.airQuality : NAN;
+    const float lux  = g_sensors.lightOk ? g_sensors.lightLux : NAN;
 
-    const bool readingChanged = !g_wsFirstTelemSent ||
-                                isnan(g_lastWsTemp) || fabsf(temp - g_lastWsTemp) >= 0.2f ||
-                                isnan(g_lastWsHum)  || fabsf(hum - g_lastWsHum)   >= 0.5f ||
-                                isnan(g_lastWsAqi)  || fabsf(aqi - g_lastWsAqi)   >= 1.0f ||
-                                isnan(g_lastWsLux)  || fabsf(lux - g_lastWsLux)   >= 2.0f;
+    const auto moved = [](float value, float last, float step) {
+        return isnan(value) != isnan(last) || fabsf(value - last) >= step;
+    };
+    const bool readingChanged = moved(temp, g_lastWsTemp, 0.2f) || moved(hum, g_lastWsHum, 1.0f) ||
+                                moved(aqi, g_lastWsAqi, 2.0f) ||
+                                moved(lux, g_lastWsLux, fmaxf(3.0f, g_sensors.lightLux * 0.1f));
 
     const uint32_t now = millis();
-    if (g_wsFirstTelemSent && ((now - g_lastWsTelemMs) < WS_TELEM_MIN_INTERVAL_MS || !readingChanged)) {
+    const uint32_t interval = g_autoSwitchedRelay ? WS_TELEM_RELAY_INTERVAL_MS
+                            : readingChanged      ? WS_TELEM_MIN_INTERVAL_MS
+                                                  : WS_TELEM_HEARTBEAT_MS;
+    if (g_wsFirstTelemSent && (now - g_lastWsTelemMs) < interval) {
         return;
     }
 
@@ -1949,15 +2252,14 @@ void maybeEmitWsTelemetry() {
     if (g_cfg.shedId.length() > 0) {
         doc["shed_id"] = g_cfg.shedId;
     }
-    doc["temperature"] = temp;
-    doc["humidity"] = hum;
-    doc["air_quality"] = aqi;
-    doc["light_lux"] = lux;
+    populateReadingsJson(doc.as<JsonObject>());
+    populateControlJson(doc.as<JsonObject>());
+    populateMetricsJson(doc["metrics"].to<JsonObject>());
     doc["sensors_connected"] = true;
     doc["sequence_number"] = g_seqNum;
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["schema_version"] = SCHEMA_VERSION;
-    doc["quality_status"] = "GOOD";
+    doc["quality_status"] = (g_sensors.tempHumOk && g_sensors.mqOk && g_sensors.lightOk) ? "GOOD" : "DEGRADED";
     JsonObject act = doc["actuators"].to<JsonObject>();
     populateActuatorsJson(act);
 
@@ -1965,6 +2267,7 @@ void maybeEmitWsTelemetry() {
     serializeJson(doc, out);
     if (g_ws.sendTXT(out)) {
         g_wsFirstTelemSent = true;
+        g_autoSwitchedRelay = false;
         g_lastWsTelemMs = now;
         g_lastWsTemp = temp;
         g_lastWsHum = hum;
@@ -2059,6 +2362,7 @@ void loop() {
     if (now - g_lastSensorMs >= SENSOR_POLL_INTERVAL_MS) {
         g_lastSensorMs = now;
         pollSensors();
+        runAutoControl();
         maybeEmitWsTelemetry();
     }
 

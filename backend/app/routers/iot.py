@@ -12,13 +12,13 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status
 
 from app.core.config import settings
 from app.core.security import get_current_user_payload
-from app.models.schemas import TelemetryPayload
 from app.services.db_service import (
     acknowledge_device_command,
     get_all_devices,
@@ -35,6 +35,8 @@ from app.services.iot_push_hub import iot_push_hub
 from app.services.telemetry_service import telemetry_service
 
 logger = logging.getLogger("iot_router")
+
+HEARTBEAT_WRITE_SECONDS = 30.0
 
 router = APIRouter(prefix="/iot", tags=["IoT WebSocket & Devices"])
 
@@ -68,6 +70,7 @@ async def _handle_esp32_websocket(
 
     active_device_id: Optional[str] = path_device_id.strip() if path_device_id else None
     registered_on_socket = False
+    last_heartbeat_at = float("-inf")
 
     try:
         while True:
@@ -157,6 +160,7 @@ async def _handle_esp32_websocket(
                 else:
                     shed_id = str(dev_record["shed_id"])
                     state = telemetry_service.get_device_actuator_state(shed_id)
+                    telemetry_service.set_edge_control(shed_id, bool(data.get("edge_control")))
                     norm_act = iot_push_hub.normalize_actuators(state)
                     await websocket.send_json({
                         "type": "SYNC_STATE",
@@ -167,8 +171,7 @@ async def _handle_esp32_websocket(
                         "farmer_name": dev_record.get("assigned_farmer_name"),
                         "shed_id": shed_id,
                         "is_auto_mode": bool(state.get("is_auto_mode", True)),
-                        "temp_target": float(state.get("temp_target") if state.get("temp_target") is not None else 26.0),
-                        "humidity_target": float(state.get("humidity_target") if state.get("humidity_target") is not None else 75.0),
+                        **iot_push_hub.targets_payload(state),
                         "actuators": norm_act,
                         **norm_act,
                     })
@@ -231,24 +234,19 @@ async def _handle_esp32_websocket(
                 ):
                     continue
 
-                update_device_heartbeat(active_device_id, data.get("sequence_number"), ws_connected=True)
-                if data.get("temperature") is not None and data.get("humidity") is not None:
-                    try:
-                        reading = TelemetryPayload(
-                            shed_id=str(dev_record["shed_id"]),
-                            device_id=active_device_id,
-                            temperature=float(data["temperature"]),
-                            humidity=float(data["humidity"]),
-                            air_quality=float(data.get("air_quality", 88.0)),
-                            light_lux=float(data.get("light_lux", 22.0)),
-                            outside_temperature=data.get("outside_temperature"),
-                            outside_humidity=data.get("outside_humidity"),
-                            sequence_number=data.get("sequence_number"),
-                            firmware_version=str(dev_record.get("firmware_version") or "1.0.0"),
-                        )
-                        telemetry_service.record_reading(reading)
-                    except Exception as te:
-                        logger.debug("WS telemetry validation/record notice for %s: %s", active_device_id, te)
+                # Every heartbeat is a Firestore write, so live readings do not each trigger one.
+                if time.monotonic() - last_heartbeat_at >= HEARTBEAT_WRITE_SECONDS:
+                    last_heartbeat_at = time.monotonic()
+                    update_device_heartbeat(active_device_id, data.get("sequence_number"), ws_connected=True)
+                try:
+                    telemetry_service.record_device_report(
+                        str(dev_record["shed_id"]),
+                        active_device_id,
+                        data,
+                        firmware_version=str(dev_record.get("firmware_version") or "1.0.0"),
+                    )
+                except Exception as te:
+                    logger.debug("WS telemetry validation/record notice for %s: %s", active_device_id, te)
 
     except WebSocketDisconnect:
         pass

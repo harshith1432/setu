@@ -99,7 +99,8 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
     final l10n = AppLocalizations.of(context);
     final isAuto = provider.isAutoMode;
     final isAdvanced = provider.isAdvancedMode;
-    final actuators = provider.shedData.actuators;
+    final shed = provider.shedData;
+    final actuators = shed.actuators;
     final preset = provider.currentStageInfo;
 
     return Container(
@@ -224,7 +225,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    'Farmers get stage-wise defaults from the lifecycle chart for temperature, humidity, air quantity, and light.',
+                    'Thresholds follow the growth stage. Change any value below to use your own instead.',
                     style: TextStyle(fontSize: 11, color: Color(0xFF4E5D50)),
                   ),
                   const SizedBox(height: 10),
@@ -251,10 +252,10 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(color: const Color(0xFFA5D6A7)),
               ),
-              child: Column(
+              child: const Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Row(
                     children: [
                       Icon(Icons.tune, color: Color(0xFF1B5E20), size: 16),
                       SizedBox(width: 6),
@@ -266,10 +267,10 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 4),
+                  SizedBox(height: 4),
                   Text(
-                    'The system will maintain your custom temperature (${provider.tempSetPoint.toStringAsFixed(1)}°C) and climate. Actuators will automatically turn on/off to reach this target.',
-                    style: const TextStyle(fontSize: 11, color: Color(0xFF4E5D50)),
+                    'Your own thresholds are used. The equipment turns on and off by itself to hold them.',
+                    style: TextStyle(fontSize: 11, color: Color(0xFF4E5D50)),
                   ),
                 ],
               ),
@@ -277,139 +278,56 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
             const SizedBox(height: 16),
           ],
 
-          // Temperature Set Point Stepper
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      l10n.translate('tempSetPoint'),
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                    ),
-                    const Text('Target cooling/heating activation', style: TextStyle(fontSize: 10, color: Color(0xFF5A695C))),
-                  ],
-                ),
+          if (!isAuto) ...[
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF3E0),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFFFB74D)),
               ),
-              const SizedBox(width: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildStepBtn('-', () => provider.adjustTempSetPoint(-0.5)),
-                  const SizedBox(width: 8),
-                  Text(
-                    provider.tempSetPoint.toStringAsFixed(1),
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 8),
-                  _buildStepBtn('+', () => provider.adjustTempSetPoint(0.5)),
-                ],
+              child: const Text(
+                'Manual Control is on, so these thresholds are paused. Switch to Auto Rules below to use them.',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFFE65100)),
               ),
-            ],
+            ),
+            const SizedBox(height: 12),
+          ],
+
+          _buildThresholdRow(
+            title: l10n.translate('tempSetPoint'),
+            rule: 'Above: cooler, water pump and fan ON\nBelow: heater ON',
+            now: shed.tempText,
+            value: provider.tempSetPoint.toStringAsFixed(1),
+            onMinus: () => provider.adjustTempSetPoint(-0.5),
+            onPlus: () => provider.adjustTempSetPoint(0.5),
           ),
           const Divider(height: 20),
-
-          // Humidity Set Point Stepper
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    l10n.translate('humiditySetPoint'),
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                  ),
-                  const Text('Target fogger/dehumidifier range', style: TextStyle(fontSize: 10, color: Color(0xFF5A695C))),
-                ],
-              ),
-              ),
-              const SizedBox(width: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildStepBtn('-', () => provider.adjustHumSetPoint(-5.0)),
-                  const SizedBox(width: 8),
-                  Text(
-                    '${provider.humSetPoint.toInt()}',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 8),
-                  _buildStepBtn('+', () => provider.adjustHumSetPoint(5.0)),
-                ],
-              ),
-            ],
+          _buildThresholdRow(
+            title: l10n.translate('humiditySetPoint'),
+            rule: 'More than 5% above: fan ON',
+            now: shed.humidityText,
+            value: '${provider.humSetPoint.toInt()}',
+            onMinus: () => provider.adjustHumSetPoint(-5.0),
+            onPlus: () => provider.adjustHumSetPoint(5.0),
           ),
           const Divider(height: 20),
-
-          // Air Quality Threshold Stepper (CO2 protection)
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Expanded(
-                child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Air Quality Threshold (%)',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                  ),
-                  Text('Triggers ventilation fan if below target', style: TextStyle(fontSize: 10, color: Color(0xFF5A695C))),
-                ],
-              ),
-              ),
-              const SizedBox(width: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildStepBtn('-', () => provider.adjustAirQualitySetPoint(-5.0)),
-                  const SizedBox(width: 8),
-                  Text(
-                    '${provider.airQualitySetPoint.toInt()}%',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 8),
-                  _buildStepBtn('+', () => provider.adjustAirQualitySetPoint(5.0)),
-                ],
-              ),
-            ],
+          _buildThresholdRow(
+            title: l10n.translate('airQualitySetPoint'),
+            rule: 'Below: ventilation fan ON',
+            now: shed.airWarmingUp ? 'sensor warming up' : shed.airText,
+            value: '${provider.airQualitySetPoint.toInt()}%',
+            onMinus: () => provider.adjustAirQualitySetPoint(-5.0),
+            onPlus: () => provider.adjustAirQualitySetPoint(5.0),
           ),
           const Divider(height: 20),
-
-          // Light Target Stepper (Research 15-30 Lux)
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Expanded(
-                child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Light Intensity Target (Lux)',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                  ),
-                  Text('Research photoperiod (15–30 Lux)', style: TextStyle(fontSize: 10, color: Color(0xFF5A695C))),
-                ],
-              ),
-              ),
-              const SizedBox(width: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildStepBtn('-', () => provider.adjustLightLuxSetPoint(-5.0)),
-                  const SizedBox(width: 8),
-                  Text(
-                    '${provider.lightLuxSetPoint.toInt()}',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 8),
-                  _buildStepBtn('+', () => provider.adjustLightLuxSetPoint(5.0)),
-                ],
-              ),
-            ],
+          _buildThresholdRow(
+            title: 'Light Threshold (Lux)',
+            rule: 'Darker: bulb ON and dimmed to match\nBrighter: bulb OFF',
+            now: shed.lightText,
+            value: '${provider.lightLuxSetPoint.toInt()}',
+            onMinus: () => provider.adjustLightLuxSetPoint(-5.0),
+            onPlus: () => provider.adjustLightLuxSetPoint(5.0),
           ),
           const Divider(height: 20),
 
@@ -420,9 +338,11 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
-                    '💡 Bulb — drag to turn on/off & dim',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  const Expanded(
+                    child: Text(
+                      '💡 Bulb — drag to turn on/off & dim',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
                   ),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -437,6 +357,12 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                     ),
                   ),
                 ],
+              ),
+              Text(
+                isAuto
+                    ? 'Auto Rules dims the bulb by itself. Dragging switches to Manual Control.'
+                    : 'You set the brightness. Auto Rules takes over again when switched on.',
+                style: const TextStyle(fontSize: 10, color: Color(0xFF5A695C)),
               ),
               Slider(
                 value: provider.lightBrightness.toDouble(),
@@ -646,7 +572,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                     backgroundColor: const Color(0xFF2E7D32),
                     content: Text(
                       isAdvanced
-                          ? 'Settings saved! Shed is maintaining ${provider.tempSetPoint.toStringAsFixed(1)}°C.'
+                          ? 'Settings saved! Target is ${provider.tempSetPoint.toStringAsFixed(1)}°C.'
                           : 'Simple Mode applied! Shed is maintaining stage defaults (${provider.currentStageInfo.tempTarget.toStringAsFixed(1)}°C).',
                     ),
                   ),
@@ -682,6 +608,39 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildThresholdRow({
+    required String title,
+    required String rule,
+    required String now,
+    required String value,
+    required VoidCallback onMinus,
+    required VoidCallback onPlus,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+              Text(rule, style: const TextStyle(fontSize: 10, color: Color(0xFF5A695C))),
+              Text(
+                'Now: $now',
+                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF2E7D32)),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        _buildStepBtn('-', onMinus),
+        const SizedBox(width: 8),
+        Text(value, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+        const SizedBox(width: 8),
+        _buildStepBtn('+', onPlus),
+      ],
     );
   }
 

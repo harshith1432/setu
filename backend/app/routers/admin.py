@@ -504,9 +504,9 @@ def set_shed_auto_mode(
     """
     Toggle auto-mode on or off for a shed.
     """
-    shed = telemetry_service.sheds.get(shed_id, telemetry_service.sheds["shed_01"])
-    shed["is_auto_mode"] = payload.is_auto_mode
-    overview = telemetry_service.get_shed_overview(shed_id)
+    overview = telemetry_service.set_auto_mode(
+        shed_id, payload.is_auto_mode, caller_user=admin_user.get("sub", "admin")
+    )
     log_audit(
         admin_user.get("sub", "admin"),
         "TOGGLE_AUTO_MODE",

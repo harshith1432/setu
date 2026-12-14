@@ -25,17 +25,47 @@ Production firmware for the **ESP32 DevKit v1 (CP2102 USB-to-UART)** controlling
 | `heater` (`🔥 Heater`) | **GPIO 25** (`PIN_HEATER`) | Digital Relay Output | **Interlocked** against `cooler` + `cooler_motor`. |
 | `light` + `light_brightness` (`💡 Bulb`, `0–100%`) | **GPIO 33** (`PIN_LIGHT_PWM`) | LEDC PWM (`5 kHz`, 8-bit `0–255`) | Single pin for both on/off and dimming — `0%` duty IS off, no separate relay pin. Dimmable LED / logic-level MOSFET dimmer driver (`0%` = `0`, `100%` = `255`). GPIO32 (formerly a dedicated ON/OFF relay) is now free for other use. |
 
-### Sensors (Optional — Safe Fallback When Unwired)
+### Sensors
 
-| Sensor | ESP32 Pin(s) | Protocol / Bus | Fallback When Disconnected |
+![Sensor wiring](sensor_wiring.png)
+
+| Sensor | Sensor pin | Connect to | Extra parts |
 | :--- | :--- | :--- | :--- |
-| **DHT22** (Temp & Humidity) | **GPIO 4** (`PIN_DHT22`) | 1-Wire (10 kΩ pull-up recommended) | `26.0 °C`, `75.0 % RH` |
-| **SHT31** (Temp & Humidity, preferred) | **GPIO 21** (`SDA`), **GPIO 22** (`SCL`) | I2C (`0x44` / `0x45`) | Falls back to DHT22, else `26.0 °C`, `75.0 % RH` |
-| **BH1750** (Light Intensity) | **GPIO 21** (`SDA`), **GPIO 22** (`SCL`) | I2C (`0x23` / `0x5C`) | Falls back to LDR, else `22.0 Lux` |
-| **MQ-135** (Air Quality / CO₂ proxy) | **GPIO 34** (`PIN_MQ135_ADC`) | ADC1 (Wi-Fi safe, 3.3 V max via divider) | `88.0 %` |
-| **LDR** (Light Divider Fallback) | **GPIO 35** (`PIN_LDR_ADC`) | ADC1 (Wi-Fi safe, 3.3 V max) | `22.0 Lux` |
+| **DHT11** (3-pin module) | `S` | **GPIO 4** (`G4`) | none |
+| | middle (VCC) | `3V3` | |
+| | `−` | `GND` | |
+| **MQ gas sensor** (LM393 board) | `VCC` | `V5` (5 V) | |
+| | `GND` | `GND` | |
+| | `AO` | 10 kΩ, then **GPIO 34** (`G34`) | 20 kΩ (two 10 kΩ in series) from `G34` to `GND` |
+| | `DO` | not used | |
+| **LDR** | one leg | `3V3` | |
+| | other leg | **GPIO 35** (`G35`) | 10 kΩ from `G35` to `GND` |
 
-When no digital sensors (`SHT31`, `DHT22`, `BH1750`) are detected, Serial telemetry reports `"sensors_connected": false` and the firmware avoids sending simulated telemetry spam over WebSocket.
+> **Warning:** `AO` can reach 5 V and an ESP32 pin allows 3.3 V at most. Never connect `AO` to `G34` without the resistors.
+
+- For a DHT22, set `DHT_SENSOR_TYPE` to `22` in `include/config.h`.
+- An SHT31 or BH1750 on I2C (`GPIO 21` SDA, `GPIO 22` SCL) is still detected and preferred when present.
+- A sensor that does not answer is left out of the telemetry. The firmware never sends a made-up value.
+- The MQ sensor needs 3 minutes to warm up after each power-on, and 24-48 hours of first use before its readings settle.
+  Its value is an air quality index (100 % = the clean air it was calibrated in), not a CO₂ or ppm measurement.
+  In fresh air, send `CAL_AIR` over serial to calibrate again.
+- Lux from an LDR is approximate. `CAL_LUX <lux>` matches it to a reference meter.
+
+### Automatic Control
+
+The ESP32 applies the thresholds itself, so control continues when the internet is down. The app sets them.
+
+| Reading | Action |
+| :--- | :--- |
+| Temperature more than 0.5 °C above target | cooler, pump and fan ON (OFF within 0.2 °C of target) |
+| Temperature more than 0.5 °C below target | heater ON (OFF within 0.2 °C of target) |
+| Humidity more than 5 % above target | fan ON (OFF at target) |
+| Air quality below target | fan ON (OFF 4 % above target) |
+| Light below target | light ON, dimmed until the LDR reads the target |
+| Light above target | light dimmed, then OFF |
+
+A relay waits at least 10 s between switches. If the DHT11 stops answering, heater and cooler turn OFF.
+The rules are in `include/control_logic.h`, with PC tests in `test/host/test_control_logic.cpp`.
 
 ---
 
@@ -61,6 +91,13 @@ When no digital sensors (`SHT31`, `DHT22`, `BH1750`) are detected, Serial teleme
 2. **Silicon Labs CP210x Windows Driver** (if your DevKit v1 shows `CP2102 USB to UART Bridge Controller` with a warning icon in Device Manager):
    - Download the **CP210x Universal Windows Driver** from [Silicon Labs](https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers).
    - Extract the archive, right-click `silabser.inf`, select **Install**, and replug the USB cable.
+
+### One-Click Install
+
+Double-click **`Flash-New-Device.bat`**. It installs PlatformIO if it is missing, builds the firmware, waits until the
+ESP32 is plugged in, **erases everything on it** and installs the new firmware. The build runs before the erase, so a
+failed build changes nothing. Afterwards, enter the Wi-Fi again through the `Setu-ESP32-Setup` hotspot. The device ID
+comes from the chip, so the farmer and shed assignment stays.
 
 ### Build & Flash Commands
 
@@ -115,6 +152,9 @@ Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
 - `ALL OFF`
 - `TEST` (safe sequential test of every relay + PWM channel)
 - `STATUS` (shows hardware `device_id`, MAC, assignment state, Wi-Fi/WS status, pins, sensors)
+- `AUTO ON` / `AUTO OFF`
+- `SET_TEMP <°C>`, `SET_HUM <%>`, `SET_AIR <%>`, `SET_LUX <lux>` (thresholds)
+- `CAL_AIR` (in fresh air), `CAL_LUX <lux>` (sensor calibration)
 - `ACTIVE_LOW 1` / `ACTIVE_LOW 0`
 - `SET_WIFI <ssid> <password>`
 - `SET_API <base_url>` (defaults to `https://setu-8vh9.onrender.com`; supports LAN `http://192.168.x.x:8000` -> `ws://`)
@@ -143,11 +183,11 @@ Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
 2. As soon as Wi-Fi connects, the ESP32 opens a persistent WebSocket connection (`wss://` on port `443` or `ws://` on LAN) to **`/api/v1/iot/ws`** with `X-Device-Key` and RFC6455 TCP keepalive (`35 s` ping / `10 s` pong timeout / `3` retries — **zero HTTP or JSON polling loops**).
 3. On connect (`WStype_CONNECTED`), the ESP32 sends **one `ONLINE`** packet:
    ```json
-   {"type":"ONLINE","device_id":"ESP32-246F28AABBCC","mac_address":"24:6F:28:AA:BB:CC","firmware_version":"1.0.0","ip_address":"192.168.1.42","device_key":"..."}
+   {"type":"ONLINE","device_id":"ESP32-246F28AABBCC","mac_address":"24:6F:28:AA:BB:CC","firmware_version":"1.1.0","edge_control":true,"ip_address":"192.168.1.42","device_key":"..."}
    ```
 4. **Unassigned State (`REGISTERED`):** If the device is not yet assigned to a farmer, the cloud replies `{"type":"REGISTERED","assigned":false}`. The ESP32 forces all relays OFF and waits silently until an Admin assigns that Device ID to a specific **`farmer_id`** and **`shed_id`** in the **Setu Admin Dashboard**.
 5. **Assigned & Power-Cut Recovery (`SYNC_STATE` / `ASSIGNED`):** When assigned (or after any power-cut reboot reconnect), the cloud immediately pushes `SYNC_STATE` / `ASSIGNED` with `{assigned: true, farmer_id, shed_id, actuators}`. The ESP32 applies the authoritative state with hardware interlock protection and sends a single `ACK`.
 6. **Strict Farmer Ownership Enforcement:** For every cloud `SET_STATE` or `SET_ACTUATOR` frame, the ESP32 verifies `assigned == true` and `frame.farmer_id == assigned_farmer_id`. Mismatched or unassigned commands are rejected with `{"type":"ACK","status":"REJECTED","error_message":"unassigned_or_farmer_mismatch"}`.
-7. **On-Change Sensor Telemetry:** When assigned and real digital sensors (`SHT31`, `DHT22`, or `BH1750`) are attached, the ESP32 sends a `TELEMETRY` frame on initial connect and thereafter only at most once per `30 s` when readings change.
+7. **Sensor Telemetry:** When assigned, the ESP32 sends a `TELEMETRY` frame when readings change (at most every `10 s`, or `3 s` after a relay switches) and at least once per minute. It carries the readings, relay states, thresholds and `metrics` (sensor health, heat index, dew point, VPD, absolute humidity, gas sensor mV, light level, Wi-Fi signal, uptime).
 
 > **Security Note:** Never commit `include/secrets.h` or place real Wi-Fi passwords or private keys in tracked files. Runtime provisioning via SoftAP or USB Serial stores credentials strictly in ESP32 NVS flash.

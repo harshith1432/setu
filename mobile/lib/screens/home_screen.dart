@@ -170,7 +170,7 @@ class HomeScreen extends StatelessWidget {
                         children: [
                           const Icon(Icons.thermostat_rounded, color: Color(0xFFE65100), size: 22),
                           Text(
-                            '${shed.indoorTemp}°C',
+                            shed.tempText,
                             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Color(0xFF1B5E20)),
                           ),
                         ],
@@ -205,7 +205,7 @@ class HomeScreen extends StatelessWidget {
                         children: [
                           const Icon(Icons.water_drop_rounded, color: Color(0xFF0288D1), size: 22),
                           Text(
-                            '${shed.indoorHumidity.toInt()}%',
+                            shed.humidityText,
                             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Color(0xFF1B5E20)),
                           ),
                         ],
@@ -236,7 +236,7 @@ class HomeScreen extends StatelessWidget {
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(16),
                     border: Border.all(
-                      color: shed.indoorAirQuality < shed.airQualityTarget
+                      color: shed.isAirLow
                           ? const Color(0xFFFFB74D)
                           : const Color(0xFFE0E7DC),
                     ),
@@ -249,15 +249,15 @@ class HomeScreen extends StatelessWidget {
                         children: [
                           Icon(
                             Icons.air_rounded,
-                            color: shed.indoorAirQuality < shed.airQualityTarget ? const Color(0xFFE65100) : const Color(0xFF00897B),
+                            color: shed.isAirLow ? const Color(0xFFE65100) : const Color(0xFF00897B),
                             size: 22,
                           ),
                           Text(
-                            '${shed.indoorAirQuality.toInt()}%',
+                            shed.airText,
                             style: TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.w800,
-                              color: shed.indoorAirQuality < shed.airQualityTarget ? const Color(0xFFE65100) : const Color(0xFF1B5E20),
+                              color: shed.isAirLow ? const Color(0xFFE65100) : const Color(0xFF1B5E20),
                             ),
                           ),
                         ],
@@ -268,12 +268,14 @@ class HomeScreen extends StatelessWidget {
                         style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF5A695C)),
                       ),
                       Text(
-                        shed.indoorAirQuality < shed.airQualityTarget
-                            ? 'CO₂ High • Fan Active'
-                            : 'Clean • Target: >=${shed.airQualityTarget.toInt()}%',
+                        !shed.airOk
+                            ? (shed.airWarmingUp ? 'Sensor warming up' : 'Sensor not connected')
+                            : shed.isAirLow
+                                ? 'Air Low • Target: >=${shed.airQualityTarget.toInt()}%'
+                                : 'Clean • Target: >=${shed.airQualityTarget.toInt()}%',
                         style: TextStyle(
                           fontSize: 10,
-                          color: shed.indoorAirQuality < shed.airQualityTarget ? const Color(0xFFD84315) : const Color(0xFF2E7D32),
+                          color: shed.isAirLow ? const Color(0xFFD84315) : const Color(0xFF2E7D32),
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -302,7 +304,7 @@ class HomeScreen extends StatelessWidget {
                             size: 22,
                           ),
                           Text(
-                            '${shed.indoorLightLux.toInt()} Lux',
+                            shed.lightText,
                             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Color(0xFF1B5E20)),
                           ),
                         ],
@@ -313,7 +315,7 @@ class HomeScreen extends StatelessWidget {
                         style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF5A695C)),
                       ),
                       Text(
-                        '${shed.photoperiodMode} • 15–30 Lux',
+                        '${l10n.translate('target')}: ${shed.lightLuxTarget.toInt()} Lux',
                         style: const TextStyle(fontSize: 10, color: Color(0xFF2E7D32), fontWeight: FontWeight.w600),
                       ),
                     ],
@@ -352,7 +354,7 @@ class HomeScreen extends StatelessWidget {
                           style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: Color(0xFF4A148C)),
                         ),
                         Text(
-                          shed.indoorAirQuality < shed.airQualityTarget
+                          shed.isAirLow
                               ? 'Low air quality detected. Exhaust fan active for fresh air circulation.'
                               : l10n.translate('everythingNormal'),
                           maxLines: 1,

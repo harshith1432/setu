@@ -96,6 +96,7 @@ class SetuProvider with ChangeNotifier {
   bool _isPullRefreshing = false;
   DateTime? _lastUserActionTime;
   DateTime? _lastSyncTime;
+  DateTime? _lastServerSyncTime;
 
   // Session & Auth state
   bool _isLoggedIn = false;
@@ -1266,6 +1267,9 @@ class SetuProvider with ChangeNotifier {
     int? lightBrightness,
   }) async {
     markUserAction();
+    if (tempTarget != null || humidityTarget != null || airQualityTarget != null || lightLuxTarget != null) {
+      _isAdvancedMode = true;
+    }
     if (tempTarget != null) _tempSetPoint = tempTarget.clamp(18.0, 35.0);
     if (humidityTarget != null) _humSetPoint = humidityTarget.clamp(40.0, 95.0);
     if (airQualityTarget != null) {
@@ -1301,49 +1305,51 @@ class SetuProvider with ChangeNotifier {
     int brightness = actuators?.lightBrightness ?? _lightBrightness;
 
     if (auto) {
-      // Dynamic precaution evaluation against user setpoints
-      if (curTemp > _tempSetPoint + 0.5) {
+      // Shows the expected result at once. Same rules as the ESP32 (control_logic.h), which
+      // makes the real decision and reports it a moment later.
+      final tempHumOk = _shedData.tempHumOk;
+      final error = curTemp - _tempSetPoint;
+      cooler = tempHumOk && error > (cooler ? 0.2 : 0.5);
+      heater = tempHumOk && !cooler && error < (heater ? -0.2 : -0.5);
+
+      final tooHumid = tempHumOk && curHum > _humSetPoint + (fan ? 0.0 : 5.0);
+      final airStopAt = (_airQualitySetPoint + 4.0).clamp(0.0, 99.0);
+      final airLow = _shedData.airOk && curAqi < (fan ? airStopAt : _airQualitySetPoint);
+      fan = cooler || tooHumid || airLow;
+
+      if (_shedData.lightOk) {
+        final band = _lightLuxSetPoint * 0.1 < 2.0 ? 2.0 : _lightLuxSetPoint * 0.1;
+        if (curLux < _lightLuxSetPoint - band) light = true;
+      }
+      if (!light) {
+        brightness = 0;
+      } else if (brightness == 0) {
+        brightness = 5;
+      }
+
+      if (!tempHumOk) {
+        overallStatus = 'CRITICAL';
+        headline = 'Temperature Sensor Not Responding';
+        subline = 'Check the DHT11 wiring. Heater and cooler stay off until it works again.';
+      } else if (cooler) {
         overallStatus = 'TOO_WARM';
         headline = 'Too Warm — Cooling Active';
-        subline = 'Indoor temperature (${curTemp.toStringAsFixed(1)}°C) exceeds target (${_tempSetPoint.toStringAsFixed(1)}°C). Automated cooling active.';
-        cooler = true;
-        heater = false;
-        fan = true;
-      } else if (curTemp < _tempSetPoint - 0.5) {
+        subline = 'Shed is ${curTemp.toStringAsFixed(1)}°C (target ${_tempSetPoint.toStringAsFixed(1)}°C). Cooler, water pump and fan are running.';
+      } else if (heater) {
         overallStatus = 'TOO_COOL';
-        headline = 'Too Cool — Shed Heater ON';
-        subline = 'Indoor temperature (${curTemp.toStringAsFixed(1)}°C) is below target (${_tempSetPoint.toStringAsFixed(1)}°C). Heating activated safely.';
-        heater = true;
-        cooler = false;
-        fan = false;
-      } else if (curHum > _humSetPoint + 5.0) {
-        overallStatus = 'HIGH_HUMIDITY';
-        headline = 'High Humidity — Exhaust Active';
-        subline = 'Indoor humidity (${curHum.toInt()}%) is above target (${_humSetPoint.toInt()}%). Exhaust fan active.';
-        fan = true;
-        cooler = false;
-        heater = false;
-      } else if (curHum < _humSetPoint - 5.0) {
-        overallStatus = 'LOW_HUMIDITY';
-        headline = 'Low Humidity — Foggers Active';
-        subline = 'Indoor humidity (${curHum.toInt()}%) is below target (${_humSetPoint.toInt()}%). Fogger humidification running.';
-        fan = false;
-        cooler = false;
-        heater = false;
-      } else if (curAqi < _airQualitySetPoint) {
+        headline = 'Too Cool — Heating Active';
+        subline = 'Shed is ${curTemp.toStringAsFixed(1)}°C (target ${_tempSetPoint.toStringAsFixed(1)}°C). Heater is running.';
+      } else if (airLow) {
         overallStatus = 'AIR_LOW';
         headline = 'Air Quality Low — Ventilation Active';
-        subline = 'Air quality is ${curAqi.toInt()}% (target >= ${_airQualitySetPoint.toInt()}%). Exhaust fan active.';
-        fan = true;
+        subline = 'Air quality is ${curAqi.round()}% (target ${_airQualitySetPoint.toInt()}%). Fan is running.';
+      } else if (tooHumid) {
+        overallStatus = 'HIGH_HUMIDITY';
+        headline = 'Too Humid — Ventilation Active';
+        subline = 'Humidity is ${curHum.round()}% (target ${_humSetPoint.toInt()}%). Fan is running.';
       } else {
-        overallStatus = 'IDEAL';
-        headline = 'Ideal for Silkworms';
         subline = 'Microclimate is comfortable at target (${_tempSetPoint.toStringAsFixed(1)}°C • ${_humSetPoint.toInt()}% RH).';
-        cooler = false;
-        heater = false;
-        fan = false;
       }
-      light = curLux >= 5.0;
     }
 
     _shedData = _shedData.copyWith(
@@ -1391,7 +1397,7 @@ class SetuProvider with ChangeNotifier {
         whyText: curHum > _humSetPoint + 5.0
             ? 'Humidity is ${curHum.toInt()}% (target ${_humSetPoint.toInt()}%). Exhaust fan is running to remove excess moisture.'
             : 'Exhaust fan is active to improve air quality to >=${_airQualitySetPoint.toInt()}%.',
-        targetDescription: 'Maintaining healthy airflow and safe CO₂ levels in the shed.',
+        targetDescription: 'Maintaining healthy airflow and clean air in the shed.',
       );
     } else {
       _aiAdvice = _aiAdvice.copyWith(
@@ -1416,9 +1422,9 @@ class SetuProvider with ChangeNotifier {
       isAutoMode: true,
       actuators: ActuatorStates(
         cooler: _shedData.actuators.cooler,
-        fan: preset.airflowPercent >= 50,
+        fan: _shedData.actuators.fan,
         heater: _shedData.actuators.heater,
-        light: true,
+        light: _shedData.actuators.light,
         lightBrightness: _lightBrightness,
       ),
     );
@@ -1442,6 +1448,7 @@ class SetuProvider with ChangeNotifier {
 
   void adjustTempSetPoint(double delta) {
     markUserAction();
+    _isAdvancedMode = true; // own value: simple mode would restore the stage default
     _tempSetPoint = (_tempSetPoint + delta).clamp(18.0, 35.0);
     _tempSetPoint = double.parse(_tempSetPoint.toStringAsFixed(1));
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
@@ -1451,6 +1458,7 @@ class SetuProvider with ChangeNotifier {
 
   void adjustHumSetPoint(double delta) {
     markUserAction();
+    _isAdvancedMode = true; // own value: simple mode would restore the stage default
     _humSetPoint = (_humSetPoint + delta).clamp(40.0, 95.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
     _pushTargetsCloudFirst();
@@ -1473,6 +1481,7 @@ class SetuProvider with ChangeNotifier {
 
   void adjustAirQualitySetPoint(double delta) {
     markUserAction();
+    _isAdvancedMode = true; // own value: simple mode would restore the stage default
     _airQualitySetPoint = (_airQualitySetPoint + delta).clamp(50.0, 95.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
     _pushTargetsCloudFirst();
@@ -1481,6 +1490,7 @@ class SetuProvider with ChangeNotifier {
 
   void adjustLightLuxSetPoint(double delta) {
     markUserAction();
+    _isAdvancedMode = true; // own value: simple mode would restore the stage default
     _lightLuxSetPoint = (_lightLuxSetPoint + delta).clamp(5.0, 80.0);
     _syncTargetsIntoShedData(isAutoMode: _isAutoMode);
     _pushTargetsCloudFirst();
@@ -1527,10 +1537,10 @@ class SetuProvider with ChangeNotifier {
     markUserAction();
     if (stage >= 1 && stage <= GrowthStageModel.allStages.length) {
       _currentGrowthStage = stage;
-      if (_isAutoMode) {
+      if (_isAutoMode && !_isAdvancedMode) {
         _applySimpleStagePreset();
       } else {
-        _syncTargetsIntoShedData(isAutoMode: false);
+        _syncTargetsIntoShedData();
       }
       _apiService.setGrowthStage(_shedData.shedId, stage);
       _apiService.updateProfile({'current_stage': stage});
@@ -1541,6 +1551,8 @@ class SetuProvider with ChangeNotifier {
 
   Future<void> _syncTelemetryToBackend() async {
     if (!_isLoggedIn) return;
+    // With an ESP32 assigned, its sensors are the only source of readings.
+    if (_shedData.assignedDeviceId != null) return;
     try {
       await _apiService.recordTelemetry(
         shedId: _shedData.shedId,
@@ -1638,23 +1650,23 @@ class SetuProvider with ChangeNotifier {
     _firestoreTelemetrySub = _firestoreService.streamLatestTelemetry(_shedData.shedId).listen(
       (serverShed) {
         if (serverShed == null) return;
+        final now = DateTime.now();
         final isRecentAction = _lastUserActionTime != null &&
-            DateTime.now().difference(_lastUserActionTime!) < const Duration(seconds: 4);
-        if (!isRecentAction) {
-          _shedData = serverShed.copyWith(
-            outsideTemp: _liveWeather?.temperature ?? serverShed.outsideTemp,
-            outsideHumidity: _liveWeather?.humidity ?? serverShed.outsideHumidity,
-            region: (_region.isNotEmpty && _region != 'My Rearing Shed') ? _region : serverShed.region,
-            assignedDeviceId: serverShed.assignedDeviceId ?? _shedData.assignedDeviceId,
-            deviceOnline: serverShed.assignedDeviceId != null
-                ? serverShed.deviceOnline
-                : _shedData.deviceOnline,
-            assignmentStatus: serverShed.assignedDeviceId != null
-                ? serverShed.assignmentStatus
-                : _shedData.assignmentStatus,
-            lastUpdated: DateTime.now(),
+            now.difference(_lastUserActionTime!) < const Duration(seconds: 4);
+        // Stored history is thinned out, so a working server connection is always fresher.
+        final serverIsLive = _lastServerSyncTime != null &&
+            now.difference(_lastServerSyncTime!) < const Duration(seconds: 15);
+        if (!isRecentAction && !serverIsLive) {
+          // A telemetry row holds readings and relay states only, no thresholds or mode.
+          _shedData = _shedData.copyWith(
+            indoorTemp: serverShed.indoorTemp,
+            indoorHumidity: serverShed.indoorHumidity,
+            indoorAirQuality: serverShed.indoorAirQuality,
+            indoorLightLux: serverShed.indoorLightLux,
+            actuators: serverShed.actuators,
+            lastUpdated: serverShed.lastUpdated,
           );
-          _lastSyncTime = DateTime.now();
+          _lastSyncTime = now;
           notifyListeners();
         }
       },
@@ -1760,6 +1772,7 @@ class SetuProvider with ChangeNotifier {
             airQualityTarget: _airQualitySetPoint,
             lightLuxTarget: _lightLuxSetPoint,
             isAutoMode: _isAutoMode,
+            isAdvancedMode: _isAdvancedMode,
             currentStage: _currentGrowthStage,
             actuators: _shedData.actuators,
             assignedDeviceId: hasMergedDev ? mergedDevId : null,
@@ -1771,6 +1784,7 @@ class SetuProvider with ChangeNotifier {
         }
 
         _lastSyncTime = DateTime.now();
+        _lastServerSyncTime = _lastSyncTime;
       } else if (deviceStatus != null) {
         final devId = deviceStatus['assigned_device_id']?.toString().trim();
         final hasDev = devId != null && devId.isNotEmpty;

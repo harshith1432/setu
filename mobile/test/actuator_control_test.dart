@@ -282,7 +282,7 @@ void main() {
       expect(find.text('❄️ Cooler (+Motor)'), findsOneWidget);
       expect(find.text('🌀 Fan'), findsOneWidget);
       expect(find.text('🔥 Heater'), findsOneWidget);
-      expect(find.textContaining('💡 Bulb ('), findsOneWidget);
+      expect(find.textContaining('💡 Bulb —'), findsOneWidget);
 
       // Tap Heater from initial Auto Mode -> toggles immediately & shows interlock confirmation
       await tester.ensureVisible(find.text('🔥 Heater'));
@@ -305,7 +305,7 @@ void main() {
       expect(provider.shedData.actuators.heater, isFalse);
       expect(find.textContaining('Safety interlock: Heater switched OFF'), findsWidgets);
 
-      // Tap Fan and Bulb
+      // Tap Fan, then set the bulb with its brightness buttons
       final fanBefore = provider.shedData.actuators.fan;
       await tester.ensureVisible(find.text('🌀 Fan'));
       await tester.pump();
@@ -313,12 +313,15 @@ void main() {
       await tester.pump();
       expect(provider.shedData.actuators.fan, !fanBefore);
 
-      final lightBefore = provider.shedData.actuators.light;
-      await tester.ensureVisible(find.textContaining('💡 Bulb ('));
+      await tester.ensureVisible(find.text('Off (0%)'));
       await tester.pump();
-      await tester.tap(find.textContaining('💡 Bulb ('));
+      await tester.tap(find.text('Off (0%)'));
       await tester.pump();
-      expect(provider.shedData.actuators.light, !lightBefore);
+      expect(provider.shedData.actuators.light, isFalse);
+      await tester.tap(find.text('Full (100%)'));
+      await tester.pump();
+      expect(provider.shedData.actuators.light, isTrue);
+      expect(provider.shedData.actuators.lightBrightness, 100);
 
       // Toggle Switch back to Auto Rules
       await tester.ensureVisible(find.byType(Switch));

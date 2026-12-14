@@ -133,6 +133,18 @@ class IoTPushHub:
             "light_brightness": light_brightness,
         }
 
+    @staticmethod
+    def targets_payload(state: Dict[str, Any]) -> Dict[str, float]:
+        """Thresholds for the board. Air and light are left out when unknown, so the board keeps its own."""
+        targets = {
+            "temp_target": float(state["temp_target"]) if state.get("temp_target") is not None else 26.0,
+            "humidity_target": float(state["humidity_target"]) if state.get("humidity_target") is not None else 75.0,
+        }
+        for key in ("air_quality_target", "light_lux_target"):
+            if state.get(key) is not None:
+                targets[key] = float(state[key])
+        return targets
+
     @classmethod
     def build_set_state_payload(
         cls,
@@ -153,8 +165,7 @@ class IoTPushHub:
             "farmer_id": farmer_id,
             "shed_id": shed_id,
             "is_auto_mode": bool(state.get("is_auto_mode", False)),
-            "temp_target": float(state.get("temp_target") if state.get("temp_target") is not None else 26.0),
-            "humidity_target": float(state.get("humidity_target") if state.get("humidity_target") is not None else 75.0),
+            **IoTPushHub.targets_payload(state),
             "actuators": norm_act,
             **norm_act,
             "source": source,
@@ -277,6 +288,8 @@ class IoTPushHub:
             "is_auto_mode": bool(payload.get("is_auto_mode", False)),
             "temp_target": payload.get("temp_target"),
             "humidity_target": payload.get("humidity_target"),
+            "air_quality_target": payload.get("air_quality_target"),
+            "light_lux_target": payload.get("light_lux_target"),
             "actuators": norm_act,
         }
         return json.dumps(fp_data, sort_keys=True)
@@ -451,8 +464,7 @@ class IoTPushHub:
             "farmer_name": dev.get("assigned_farmer_name"),
             "shed_id": shed_id,
             "is_auto_mode": bool(state.get("is_auto_mode", True)),
-            "temp_target": float(state.get("temp_target") if state.get("temp_target") is not None else 26.0),
-            "humidity_target": float(state.get("humidity_target") if state.get("humidity_target") is not None else 75.0),
+            **IoTPushHub.targets_payload(state),
             "actuators": norm_act,
             **norm_act,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -571,24 +583,29 @@ class IoTPushHub:
                                 if farmers:
                                     owner_id = farmers[0].get("id")
 
+                            push_state: Dict[str, Any] = {
+                                "actuators": norm_act,
+                                "is_auto_mode": bool(data.get("is_auto_mode", True)),
+                                "temp_target": data.get("temp_target", 26.0),
+                                "humidity_target": data.get("humidity_target", 75.0),
+                                "air_quality_target": data.get("air_quality_target"),
+                                "light_lux_target": data.get("light_lux_target"),
+                            }
                             try:
                                 from app.services.telemetry_service import telemetry_service
                                 telemetry_service.apply_cloud_shed_snapshot(sid, {
                                     **data,
                                     "actuators": norm_act,
                                 })
+                                # Same resolved thresholds as the REST path, so both pushes agree.
+                                push_state = telemetry_service.get_device_actuator_state(sid)
                             except Exception as te:
                                 logger.debug("Shed watcher cache sync notice: %s", te)
 
                             self.push_shed_state_to_assigned_devices(
                                 sid,
                                 farmer_id=owner_id,
-                                state={
-                                    "actuators": norm_act,
-                                    "is_auto_mode": bool(data.get("is_auto_mode", True)),
-                                    "temp_target": data.get("temp_target", 26.0),
-                                    "humidity_target": data.get("humidity_target", 75.0),
-                                },
+                                state=push_state,
                                 source="firestore_sheds_watcher",
                             )
                     except Exception as cb_err:
@@ -743,6 +760,8 @@ class IoTPushHub:
                                 "is_auto_mode": is_auto,
                                 "temp_target": float(payload_map.get("temp_target") or current_state.get("temp_target") or 26.0),
                                 "humidity_target": float(payload_map.get("humidity_target") or current_state.get("humidity_target") or 75.0),
+                                "air_quality_target": payload_map.get("air_quality_target") or current_state.get("air_quality_target"),
+                                "light_lux_target": payload_map.get("light_lux_target") or current_state.get("light_lux_target"),
                             }
 
                             self.mark_shed_cloud_state(dev_shed_id, next_state)

@@ -68,6 +68,12 @@ class ShedData {
   final String assignmentStatus;
   final DateTime lastUpdated;
 
+  /// Sensor health and derived values from the ESP32. Empty when it is not reporting live.
+  final Map<String, dynamic> metrics;
+
+  /// True while an ESP32 that applies the thresholds itself is reporting live.
+  final bool edgeControl;
+
   ShedData({
     required this.shedId,
     required this.farmName,
@@ -97,7 +103,23 @@ class ShedData {
     this.deviceOnline = false,
     this.assignmentStatus = 'UNASSIGNED',
     required this.lastUpdated,
+    this.metrics = const {},
+    this.edgeControl = false,
   });
+
+  bool get tempHumOk => metrics['temp_hum_ok'] != false;
+  bool get airOk => metrics['air_ok'] != false;
+  bool get airWarmingUp => metrics['air_warming_up'] == true;
+  bool get lightOk => metrics['light_ok'] != false;
+  bool get isAirLow => airOk && indoorAirQuality < airQualityTarget;
+
+  // A sensor without a reading shows "--", never a number that looks real.
+  String get tempText => tempHumOk ? '${indoorTemp.toStringAsFixed(1)}°C' : '--';
+  String get humidityText => tempHumOk ? '${indoorHumidity.round()}%' : '--';
+  String get airText => airOk ? '${indoorAirQuality.round()}%' : '--';
+  String get lightText => lightOk ? '${indoorLightLux.round()} Lux' : '--';
+
+  double? metric(String key) => (metrics[key] as num?)?.toDouble();
 
   factory ShedData.fromJson(Map<String, dynamic> json) {
     final rawDeviceId = json['assigned_device_id']?.toString().trim();
@@ -133,6 +155,8 @@ class ShedData {
       assignmentStatus: json['assignment_status']?.toString() ??
           (resolvedDeviceId != null ? 'ASSIGNED' : 'UNASSIGNED'),
       lastUpdated: DateTime.tryParse(json['last_updated'] ?? '') ?? DateTime.now(),
+      metrics: json['metrics'] is Map ? Map<String, dynamic>.from(json['metrics']) : const {},
+      edgeControl: json['edge_control'] == true,
     );
   }
 
@@ -166,6 +190,8 @@ class ShedData {
     bool? deviceOnline,
     String? assignmentStatus,
     DateTime? lastUpdated,
+    Map<String, dynamic>? metrics,
+    bool? edgeControl,
   }) {
     return ShedData(
       shedId: shedId ?? this.shedId,
@@ -198,6 +224,8 @@ class ShedData {
       deviceOnline: deviceOnline ?? this.deviceOnline,
       assignmentStatus: assignmentStatus ?? this.assignmentStatus,
       lastUpdated: lastUpdated ?? this.lastUpdated,
+      metrics: metrics ?? this.metrics,
+      edgeControl: edgeControl ?? this.edgeControl,
     );
   }
 }

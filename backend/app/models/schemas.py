@@ -142,6 +142,12 @@ class TelemetryPayload(BaseModel):
     schema_version: Optional[str] = "1.0"
     quality_status: Optional[str] = "GOOD"
 
+    # Boards that apply the thresholds themselves report what they actually switched,
+    # plus sensor health and derived values (dew point, VPD, ...).
+    edge_control: bool = False
+    actuators: Optional[ActuatorStates] = None
+    metrics: Optional[Dict[str, Any]] = None
+
 class TelemetryBatchPayload(BaseModel):
     items: List[TelemetryPayload]
 
@@ -275,6 +281,9 @@ class ShedOverview(BaseModel):
     device_online: bool = False
     assignment_status: str = "UNASSIGNED"
     last_updated: datetime
+    # Live extras from the board; empty when it has not reported recently.
+    metrics: Dict[str, Any] = Field(default_factory=dict)
+    edge_control: bool = False
 
 
 # ==============================================================================

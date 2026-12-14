@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../models/live_sensor_facts.dart';
 import '../providers/setu_provider.dart';
 
 class DetailedMetricsModal extends StatelessWidget {
@@ -16,7 +17,8 @@ class DetailedMetricsModal extends StatelessWidget {
         color: Colors.white,
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      child: Column(
+      child: SingleChildScrollView(
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -46,19 +48,21 @@ class DetailedMetricsModal extends StatelessWidget {
           ),
           const SizedBox(height: 14),
 
-          _buildMetricRow('Current Shed Temperature', '${shed.indoorTemp} °C'),
-          _buildMetricRow('Current Shed Humidity', '${shed.indoorHumidity.toInt()} %'),
-          _buildMetricRow('Air Quantity Target', '${provider.airflowSetPoint} %'),
-          _buildMetricRow('Light Target', '${provider.lightSetPoint} %'),
+          _buildMetricRow('Current Shed Temperature', shed.tempText),
+          _buildMetricRow('Current Shed Humidity', shed.humidityText),
+          _buildMetricRow('Air Quality', '${shed.airText} (target ${shed.airQualityTarget.toInt()}%)'),
+          _buildMetricRow('Light', '${shed.lightText} (target ${shed.lightLuxTarget.toInt()} Lux)'),
           _buildMetricRow('Live Outside Temperature', '${shed.outsideTemp} °C'),
           _buildMetricRow('Live Outside Humidity', '${shed.outsideHumidity.toInt()} %'),
           _buildMetricRow('Current User Location', provider.liveWeather?.locationName ?? provider.region),
           _buildMetricRow('Weather Data Source', (provider.liveWeather?.isGps ?? false) ? '● Device GPS Live' : '● Internet Live Feed', isGreen: true),
           _buildMetricRow('System Status', shed.actuators.cooler ? '● Cooling ON' : '● Normal Standby', isGreen: true),
           _buildMetricRow('Light Relay', shed.actuators.light ? '● Light ON' : '● Light OFF', isGreen: shed.actuators.light),
-          _buildMetricRow('ESP32 Node IP & Ping', '192.168.1.104 (22 ms)'),
+          for (final fact in liveSensorFacts(shed))
+            _buildMetricRow(fact.label, fact.value, isGreen: fact.good),
           const SizedBox(height: 14),
         ],
+        ),
       ),
     );
   }

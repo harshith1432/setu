@@ -141,6 +141,10 @@ def submit_device_command(
         payload_map = dict(cmd.command_payload or {})
         merged_act = dict(current_state)
         prefer_heater = False
+        switches_actuator = any(
+            k in payload_map
+            for k in ("actuator", "actuators", "cooler", "motor", "cooler_motor", "fan", "heater", "light", "light_brightness")
+        )
         if isinstance(payload_map.get("actuators"), dict):
             merged_act.update(payload_map["actuators"])
         elif payload_map.get("actuator"):
@@ -178,7 +182,11 @@ def submit_device_command(
         next_state = {
             **current_state,
             "actuators": norm_act,
-            "is_auto_mode": bool(payload_map.get("is_auto_mode", current_state.get("is_auto_mode", False))),
+            # Naming an actuator means manual control; a board in automatic mode would ignore it.
+            "is_auto_mode": bool(payload_map.get(
+                "is_auto_mode",
+                False if switches_actuator else current_state.get("is_auto_mode", False),
+            )),
         }
         ws_payload = iot_push_hub.build_set_state_payload(
             device_id=cmd.device_id,
