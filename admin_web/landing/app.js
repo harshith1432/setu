@@ -203,7 +203,7 @@ async function fetchLiveTelemetry() {
 
     // Actuators
     if (data.actuators) {
-      updateActuatorChip('chipCooler', data.actuators.cooler, 'Cooling Active', 'Cooler Standby');
+      updateActuatorChip('chipCooler', data.actuators.cooler, 'Pump Running', 'Pump Standby');
       updateActuatorChip('chipHeater', data.actuators.heater, 'Heating Active', 'Heater Standby');
       updateActuatorChip('chipFan', data.actuators.fan, 'Vent Active', 'Vent Standby');
       const pwmChip = document.getElementById('chipPwm');

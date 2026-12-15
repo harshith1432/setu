@@ -279,7 +279,7 @@ void main() {
       expect(find.text('Auto Rules'), findsWidgets);
       expect(find.text('Manual Control'), findsOneWidget);
       expect(find.byType(Switch), findsOneWidget);
-      expect(find.text('❄️ Cooler (+Motor)'), findsOneWidget);
+      expect(find.text('💧 Water Pump'), findsOneWidget);
       expect(find.text('🌀 Fan'), findsOneWidget);
       expect(find.text('🔥 Heater'), findsOneWidget);
       expect(find.textContaining('💡 Bulb —'), findsOneWidget);
@@ -293,12 +293,12 @@ void main() {
       expect(provider.isAutoMode, isFalse);
       expect(provider.shedData.actuators.heater, isTrue);
       expect(provider.shedData.actuators.cooler, isFalse);
-      expect(find.textContaining('Safety interlock: Cooler + Motor switched OFF'), findsWidgets);
+      expect(find.textContaining('Safety interlock: Water Pump switched OFF'), findsWidgets);
 
-      // Tap Cooler (+Motor) -> toggles Cooler ON and forces Heater OFF
-      await tester.ensureVisible(find.text('❄️ Cooler (+Motor)'));
+      // Tap Water Pump -> toggles cooling ON and forces Heater OFF
+      await tester.ensureVisible(find.text('💧 Water Pump'));
       await tester.pump();
-      await tester.tap(find.text('❄️ Cooler (+Motor)'));
+      await tester.tap(find.text('💧 Water Pump'));
       await tester.pump();
       expect(provider.shedData.actuators.cooler, isTrue);
       expect(provider.shedData.actuators.motor, isTrue);
@@ -354,7 +354,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('Cooler + Motor'), findsOneWidget);
+      expect(find.text('Water Pump'), findsOneWidget);
       expect(find.text('Vent Fan'), findsOneWidget);
       expect(find.text('Heater'), findsOneWidget);
       expect(find.text('Bulb (PWM)'), findsOneWidget);
@@ -385,9 +385,9 @@ void main() {
       expect(provider.shedData.actuators.heater, isTrue);
       expect(provider.shedData.actuators.cooler, isFalse);
 
-      await tester.ensureVisible(find.text('Cooler + Motor'));
+      await tester.ensureVisible(find.text('Water Pump'));
       await tester.pump();
-      await tester.tap(find.text('Cooler + Motor'));
+      await tester.tap(find.text('Water Pump'));
       await tester.pump();
       expect(provider.shedData.actuators.cooler, isTrue);
       expect(provider.shedData.actuators.heater, isFalse);

@@ -197,7 +197,7 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
                             const Icon(Icons.location_on, size: 10, color: Color(0xFF2E7D32)),
                             const SizedBox(width: 3),
                             Text(
-                              provider.liveWeather?.locationName ?? provider.region,
+                              provider.region,
                               style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Color(0xFF1B5E20)),
                             ),
                           ],
@@ -220,8 +220,6 @@ class _EnvironmentScreenState extends State<EnvironmentScreen> {
                       _buildMetricCell('Light Intensity', shed.lightText),
                       _buildMetricCell('Bulb Brightness', '${shed.actuators.lightBrightness} % PWM', isGreen: shed.actuators.light),
                       _buildMetricCell('Photoperiod Cycle', shed.photoperiodMode),
-                      _buildMetricCell('Outside Temp (Live)', '${shed.outsideTemp} °C'),
-                      _buildMetricCell('Outside Humidity (Live)', '${shed.outsideHumidity.toInt()} %'),
                       _buildMetricCell('Ventilation Fan', shed.actuators.fan ? 'Active' : 'Standby', isGreen: shed.actuators.fan),
                       for (final fact in liveSensorFacts(shed))
                         _buildMetricCell(fact.label, fact.value, isGreen: fact.good),

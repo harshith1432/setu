@@ -249,8 +249,6 @@ class ApiService {
     required double humidity,
     double? airQuality,
     double? lightLux,
-    double? outsideTemp,
-    double? outsideHumidity,
   }) async {
     for (final base in candidateUrls) {
       try {
@@ -263,8 +261,6 @@ class ApiService {
             'humidity': humidity,
             'air_quality': airQuality ?? 88.0,
             'light_lux': lightLux ?? 22.0,
-            'outside_temperature': outsideTemp,
-            'outside_humidity': outsideHumidity,
             'timestamp': DateTime.now().toUtc().toIso8601String(),
           }),
         ).timeout(const Duration(seconds: 4));
@@ -358,11 +354,11 @@ class ApiService {
     }
 
     return AIAdvice(
-      whyText: 'Outside temperature is high (34.2°C) today, so cooling is activated to keep the shed comfortable for silkworms.',
-      currentAction: 'Cooling is ON',
+      whyText: 'The shed sensor reads above the target temperature, so the water pump and fan are running to keep silkworms comfortable.',
+      currentAction: 'Water Pump & Fan ON',
       targetDescription: 'To maintain suitable temperature, humidity, airflow, and light for the current lifecycle phase.',
       bulletPoints: [
-        'Outside temperature is high and heat permeates through the shed roof.',
+        'The ESP32 temperature sensor reads above the target set for this stage.',
         'Silkworms can get stressed and lose appetite in high heat (>28°C).',
         'Cooling helps maintain a safe environment and prevents cocoon quality loss.'
       ],

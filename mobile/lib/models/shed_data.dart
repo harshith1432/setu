@@ -51,8 +51,6 @@ class ShedData {
   final double indoorHumidity;
   final double indoorAirQuality;
   final double indoorLightLux;
-  final double outsideTemp;
-  final double outsideHumidity;
   final ActuatorStates actuators;
   final bool isAutoMode;
   final bool isAdvancedMode;
@@ -87,8 +85,6 @@ class ShedData {
     required this.indoorHumidity,
     this.indoorAirQuality = 88.0,
     this.indoorLightLux = 22.0,
-    required this.outsideTemp,
-    required this.outsideHumidity,
     required this.actuators,
     required this.isAutoMode,
     this.isAdvancedMode = false,
@@ -138,8 +134,6 @@ class ShedData {
       indoorHumidity: (json['indoor_humidity'] as num?)?.toDouble() ?? 74.0,
       indoorAirQuality: (json['indoor_air_quality'] as num?)?.toDouble() ?? 88.0,
       indoorLightLux: (json['indoor_light_lux'] as num?)?.toDouble() ?? 22.0,
-      outsideTemp: (json['outside_temp'] as num?)?.toDouble() ?? 34.2,
-      outsideHumidity: (json['outside_humidity'] as num?)?.toDouble() ?? 58.0,
       actuators: ActuatorStates.fromJson(json['actuators'] ?? {}),
       isAutoMode: json['is_auto_mode'] ?? true,
       isAdvancedMode: json['is_advanced_mode'] ?? false,
@@ -173,8 +167,6 @@ class ShedData {
     double? indoorHumidity,
     double? indoorAirQuality,
     double? indoorLightLux,
-    double? outsideTemp,
-    double? outsideHumidity,
     ActuatorStates? actuators,
     bool? isAutoMode,
     bool? isAdvancedMode,
@@ -206,8 +198,6 @@ class ShedData {
       indoorHumidity: indoorHumidity ?? this.indoorHumidity,
       indoorAirQuality: indoorAirQuality ?? this.indoorAirQuality,
       indoorLightLux: indoorLightLux ?? this.indoorLightLux,
-      outsideTemp: outsideTemp ?? this.outsideTemp,
-      outsideHumidity: outsideHumidity ?? this.outsideHumidity,
       actuators: actuators ?? this.actuators,
       isAutoMode: isAutoMode ?? this.isAutoMode,
       isAdvancedMode: isAdvancedMode ?? this.isAdvancedMode,

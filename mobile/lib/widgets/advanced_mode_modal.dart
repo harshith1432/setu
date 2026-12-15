@@ -40,7 +40,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
     if (actuator == 'cooler' && isOn && wasHeaterOn) {
       interlockNote = 'Safety interlock: Heater switched OFF.';
     } else if (actuator == 'heater' && isOn && wasCoolerOn) {
-      interlockNote = 'Safety interlock: Cooler + Motor switched OFF.';
+      interlockNote = 'Safety interlock: Water Pump switched OFF.';
     }
 
     final stateLabel = actuator == 'light'
@@ -296,7 +296,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
 
           _buildThresholdRow(
             title: l10n.translate('tempSetPoint'),
-            rule: 'Above: cooler, water pump and fan ON\nBelow: heater ON',
+            rule: 'Above: water pump and fan ON\nBelow: heater ON',
             now: shed.tempText,
             value: provider.tempSetPoint.toStringAsFixed(1),
             onMinus: () => provider.adjustTempSetPoint(-0.5),
@@ -486,9 +486,9 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                   children: [
                     Expanded(
                       child: _buildRelayBtn(
-                        '❄️ Cooler (+Motor)',
+                        '💧 Water Pump',
                         actuators.cooler,
-                        () => _handleActuatorTap(context, provider, 'cooler', 'Cooler + Motor'),
+                        () => _handleActuatorTap(context, provider, 'cooler', 'Water Pump'),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -548,7 +548,7 @@ class _AdvancedModeModalState extends State<AdvancedModeModal> {
                 ],
                 const SizedBox(height: 6),
                 const Text(
-                  '⚠️ Safety interlock: Heater and Cooler (+Motor) can never run at the same time.',
+                  '⚠️ Safety interlock: Heater and Water Pump can never run at the same time.',
                   style: TextStyle(fontSize: 9.5, color: Color(0xFFC62828)),
                 ),
               ],

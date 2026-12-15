@@ -103,7 +103,7 @@ struct ControlInputs {
 };
 
 struct Outputs {
-    bool cooler = false;  // also drives the water pump
+    bool cooler = false;  // cooling: water pump on, and the fan runs with it
     bool fan = false;
     bool heater = false;
     int lightBrightness = 0;  // 0..100 %, 0 = off
@@ -170,7 +170,7 @@ private:
     }
 
     void updateFan(const ControlInputs& in, const Targets& t, const Outputs& now, uint32_t nowMs, Outputs& next) {
-        bool want = next.cooler;  // the fan always runs together with the cooler and pump
+        bool want = next.cooler;  // the fan always runs together with the water pump
         if (in.tempHumOk) {
             want = want || in.humidity > t.humidity + (now.fan ? 0.0f : HUMIDITY_ON_BAND);
         }

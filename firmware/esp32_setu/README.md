@@ -20,9 +20,9 @@ Production firmware for the **ESP32 DevKit v1 (CP2102 USB-to-UART)** controlling
 
 | Mobile App Actuator | ESP32 Pin(s) | Signal Type | Notes |
 | :--- | :--- | :--- | :--- |
-| `cooler` (`❄️ Cooler`) | **GPIO 26** (`PIN_COOLER`) + **GPIO 19** (`PIN_COOLER_MOTOR`) | Digital Relay Output | **Coupled:** Turning `cooler` ON or OFF drives **both** GPIO 26 (cooler) and GPIO 19 (cooler pump/motor) simultaneously. |
+| `cooler` (`💧 Water Pump`) | **GPIO 19** (`PIN_COOLER_MOTOR`) | Digital Relay Output | Cooling: the water pump wets the cooler pads and the fan runs with it. The cooler itself takes no power, so it has no relay and **GPIO 26 is free**. The protocol keeps the name `cooler` for cooling. |
 | `fan` (`🌀 Fan`) | **GPIO 27** (`PIN_FAN`) | Digital Relay Output | Exhaust / ventilation fan relay. |
-| `heater` (`🔥 Heater`) | **GPIO 25** (`PIN_HEATER`) | Digital Relay Output | **Interlocked** against `cooler` + `cooler_motor`. |
+| `heater` (`🔥 Heater`) | **GPIO 25** (`PIN_HEATER`) | Digital Relay Output | **Interlocked** against the water pump. |
 | `light` + `light_brightness` (`💡 Bulb`, `0–100%`) | **GPIO 33** (`PIN_LIGHT_PWM`) | LEDC PWM (`5 kHz`, 8-bit `0–255`) | Single pin for both on/off and dimming — `0%` duty IS off, no separate relay pin. Dimmable LED / logic-level MOSFET dimmer driver (`0%` = `0`, `100%` = `255`). GPIO32 (formerly a dedicated ON/OFF relay) is now free for other use. |
 
 ### Sensors
@@ -57,29 +57,29 @@ The ESP32 applies the thresholds itself, so control continues when the internet 
 
 | Reading | Action |
 | :--- | :--- |
-| Temperature more than 0.5 °C above target | cooler, pump and fan ON (OFF within 0.2 °C of target) |
+| Temperature more than 0.5 °C above target | water pump and fan ON (OFF within 0.2 °C of target) |
 | Temperature more than 0.5 °C below target | heater ON (OFF within 0.2 °C of target) |
 | Humidity more than 5 % above target | fan ON (OFF at target) |
 | Air quality below target | fan ON (OFF 4 % above target) |
 | Light below target | light ON, dimmed until the LDR reads the target |
 | Light above target | light dimmed, then OFF |
 
-A relay waits at least 10 s between switches. If the DHT11 stops answering, heater and cooler turn OFF.
+A relay waits at least 10 s between switches. If the DHT11 stops answering, heater and water pump turn OFF.
 The rules are in `include/control_logic.h`, with PC tests in `test/host/test_control_logic.cpp`.
 
 ---
 
 ## 2. Relay Polarity & Hardware Safety Interlock
 
-- **Boot & Power-Cut Safety:** On power-on or reboot, all actuator GPIOs (`25, 26, 19, 27, 32, 33`) initialize **safely OFF** and remain OFF until the cloud pushes `SYNC_STATE` / `ASSIGNED` (or a local Serial command is issued).
+- **Boot & Power-Cut Safety:** On power-on or reboot, all actuator GPIOs (`25, 19, 27, 33`) initialize **safely OFF** and remain OFF until the cloud pushes `SYNC_STATE` / `ASSIGNED` (or a local Serial command is issued).
 - **Default Polarity (`Active-HIGH`):** `relayActiveLow = false` (`HIGH` = Relay ON, `LOW` = Relay OFF).
 - **Optocoupler Modules (`Active-LOW`):** Many 4-channel optocoupler boards trigger on `LOW`. Toggle at runtime via USB Serial (persisted in ESP32 NVS `Preferences`):
   - `ACTIVE_LOW 1` -> `LOW = ON`, `HIGH = OFF`
   - `ACTIVE_LOW 0` -> `HIGH = ON`, `LOW = OFF`
 - **Hard Safety Interlock:**
-  - `heater` (`GPIO 25`) and `cooler` (`GPIO 26` + `GPIO 19`) can **never** be active simultaneously.
-  - Turning `heater` ON forcibly turns `cooler` and `cooler_motor` OFF first (with a `20 ms` break-before-make dead-time).
-  - Turning `cooler` ON forcibly turns `heater` OFF first.
+  - `heater` (`GPIO 25`) and the water pump (`cooler`, `GPIO 19`) can **never** be active simultaneously.
+  - Turning `heater` ON forcibly turns the water pump OFF first (with a `20 ms` break-before-make dead-time).
+  - Turning the water pump (`cooler`) ON forcibly turns `heater` OFF first.
   - If any JSON payload requests both `heater: true` and `cooler: true` at the same time, the firmware forces **both OFF** and logs a safety interlock alert.
 
 ---
@@ -144,7 +144,7 @@ The ESP32 responds with single-line JSON acknowledgements and periodic Serial te
 
 ### Human Serial Monitor Commands
 Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
-- `COOLER ON` / `COOLER OFF`
+- `PUMP ON` / `PUMP OFF` (also `COOLER ON` / `COOLER OFF`)
 - `FAN ON` / `FAN OFF`
 - `HEATER ON` / `HEATER OFF`
 - `LIGHT ON` / `LIGHT OFF`

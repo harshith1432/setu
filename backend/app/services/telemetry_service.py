@@ -301,7 +301,7 @@ class TelemetryService:
         target = control["temp_target"]
         if act.cooler:
             return ("TOO_WARM", "Too Warm — Cooling Active",
-                    f"Shed is {temp:.1f}°C (target {target:.1f}°C). Cooler, water pump and fan are running.")
+                    f"Shed is {temp:.1f}°C (target {target:.1f}°C). Water pump and fan are running.")
         if act.heater:
             return ("TOO_COOL", "Too Cool — Heating Active",
                     f"Shed is {temp:.1f}°C (target {target:.1f}°C). Heater is running.")

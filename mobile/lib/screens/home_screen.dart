@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/setu_provider.dart';
 import '../l10n/app_localizations.dart';
-import '../widgets/live_weather_card.dart';
 import '../widgets/esp32_assignment_badge.dart';
 import 'products_screen.dart';
 import 'orders_screen.dart';
@@ -53,10 +52,6 @@ class HomeScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Live Location & Weather Feed
-          const LiveWeatherCard(),
-          const SizedBox(height: 12),
-
           // Big Friendly Status Card
           Container(
             padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
@@ -551,10 +546,10 @@ class HomeScreen extends StatelessWidget {
                     children: [
                       _buildEquipmentChip(
                         Icons.ac_unit_rounded,
-                        'Cooler + Motor',
+                        'Water Pump',
                         shed.actuators.cooler ? 'Motor ON' : 'Off',
                         shed.actuators.cooler,
-                        onTap: () => _toggleEquipment(context, provider, 'cooler', 'Cooler + Motor'),
+                        onTap: () => _toggleEquipment(context, provider, 'cooler', 'Water Pump'),
                       ),
                       const SizedBox(width: 8),
                       _buildEquipmentChip(
@@ -701,7 +696,7 @@ class HomeScreen extends StatelessWidget {
     if (actuator == 'cooler' && isOn && wasHeaterOn) {
       interlock = ' (Safety interlock: Heater OFF)';
     } else if (actuator == 'heater' && isOn && wasCoolerOn) {
-      interlock = ' (Safety interlock: Cooler + Motor OFF)';
+      interlock = ' (Safety interlock: Water Pump OFF)';
     }
 
     final messenger = ScaffoldMessenger.maybeOf(context);

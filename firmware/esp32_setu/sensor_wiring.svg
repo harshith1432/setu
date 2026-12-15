@@ -20,9 +20,7 @@
 <rect x="482" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
 <text x="507" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G27</text>
 <text x="507" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">fan</text>
-<rect x="535" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
-<text x="560" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G26</text>
-<text x="560" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">cooler</text>
+<text x="560" y="131" font-size="13" fill="#90A4AE" font-weight="400" text-anchor="middle">G26</text>
 <rect x="588" y="114" width="50" height="24" rx="5" fill="#FFE9A8" stroke="#FFE9A8" stroke-width="1"/>
 <text x="613" y="131" font-size="14" fill="#4E3B00" font-weight="700" text-anchor="middle">G25</text>
 <text x="613" y="154" font-size="13" fill="#FFE9A8" font-weight="600" text-anchor="middle">heater</text>

@@ -2754,7 +2754,7 @@ function updateLiveDashboardMetrics(overview) {
   const pwmDisplay = document.getElementById('pwmValueDisplay');
 
   if (overview.actuators) {
-    updateActuatorPill(coolerEl, overview.actuators.cooler, 'COOLING', 'STANDBY');
+    updateActuatorPill(coolerEl, overview.actuators.cooler, 'PUMP ON', 'STANDBY');
     updateActuatorPill(heaterEl, overview.actuators.heater, 'HEATING', 'STANDBY');
     updateActuatorPill(fanEl, overview.actuators.fan, 'VENTING', 'STANDBY');
     if (pwmEl) pwmEl.textContent = `${overview.actuators.light_brightness}% PWM`;
@@ -12572,7 +12572,7 @@ function renderStageThresholds(stages) {
           <div style="background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; font-size: 0.74rem; margin-bottom: 12px;">
             <span style="color: var(--text-muted); display: flex; align-items: center; gap: 5px;">
               <i data-lucide="wind" style="width: 13px; height: 13px; color: var(--brand-primary);"></i>
-              Cooler / Fan Trigger:
+              Pump / Fan Trigger:
             </span>
             <strong style="color: var(--text-main); font-family: var(--font-mono);">+${s.fan_trigger_offset || 1.5}°C above max</strong>
           </div>

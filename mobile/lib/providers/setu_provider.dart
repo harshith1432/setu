@@ -9,10 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/shed_data.dart';
 import '../models/growth_stage.dart';
 import '../models/ai_advice.dart';
-import '../models/live_weather_data.dart';
 import '../services/api_service.dart';
 import '../services/firestore_service.dart';
-import '../services/location_weather_service.dart';
+import '../services/location_service.dart';
 
 class SetuProvider with ChangeNotifier {
   static const _secureStorage = FlutterSecureStorage();
@@ -53,7 +52,7 @@ class SetuProvider with ChangeNotifier {
   ApiService get apiService => _apiService;
   final FirestoreService _firestoreService = FirestoreService();
   FirestoreService get firestoreService => _firestoreService;
-  final LocationWeatherService _weatherService = LocationWeatherService();
+  final LocationService _locationService = LocationService();
 
   // Lazily constructed so iOS does not touch GIDSignIn before GoogleService-Info.plist is checked.
   GoogleSignIn? _googleSignInInstance;
@@ -73,9 +72,7 @@ class SetuProvider with ChangeNotifier {
     return _googleSignInInstance!;
   }
 
-  LiveWeatherData? _liveWeather;
-  bool _isLoadingWeather = false;
-  String? _weatherErrorMessage;
+  bool _isLocating = false;
 
   Locale _locale = const Locale('en');
   int _currentBottomNavIndex = 0;
@@ -134,8 +131,6 @@ class SetuProvider with ChangeNotifier {
     indoorHumidity: 80.0,
     indoorAirQuality: 88.0,
     indoorLightLux: 22.0,
-    outsideTemp: 34.2,
-    outsideHumidity: 58.0,
     actuators: ActuatorStates(cooler: true, fan: true, heater: false, light: true, lightBrightness: 35),
     isAutoMode: true,
     isAdvancedMode: false,
@@ -150,11 +145,11 @@ class SetuProvider with ChangeNotifier {
   );
 
   AIAdvice _aiAdvice = AIAdvice(
-    whyText: 'Outside temperature is high (34.2°C) today, so cooling is activated to keep the shed comfortable for silkworms.',
-    currentAction: 'Cooling is ON',
+    whyText: 'The shed sensor reads above the target temperature, so the water pump and fan are running to keep silkworms comfortable.',
+    currentAction: 'Water Pump & Fan ON',
     targetDescription: 'To maintain stable temperature, humidity, airflow, and light for III instar silkworms.',
     bulletPoints: [
-      'Outside temperature is high and heat permeates through the shed roof.',
+      'The ESP32 temperature sensor reads above the target set for this stage.',
       'Silkworms can get stressed and lose appetite in high heat (>28°C).',
       'Cooling helps maintain a safe environment and prevents cocoon quality loss.'
     ],
@@ -220,9 +215,7 @@ class SetuProvider with ChangeNotifier {
   String get experience => _experience;
 
   // Live Location & Weather Getters
-  LiveWeatherData? get liveWeather => _liveWeather;
-  bool get isLoadingWeather => _isLoadingWeather;
-  String? get weatherErrorMessage => _weatherErrorMessage;
+  bool get isLocating => _isLocating;
 
   // --- Persistent Session Management ---
   Future<void> _loadSessionFromPreferences() async {
@@ -301,7 +294,7 @@ class SetuProvider with ChangeNotifier {
               startAutoRefresh(interval: const Duration(seconds: 3));
             }
             notifyListeners();
-            refreshLiveWeather();
+            refreshLocation();
           }
         });
       }
@@ -311,8 +304,8 @@ class SetuProvider with ChangeNotifier {
       _isInitialized = true;
       if (!_isDisposed) {
         notifyListeners();
-        // Fetch live real-time ambient weather for the saved location
-        refreshLiveWeather();
+        // Find the farm location (no weather is fetched: shed readings come from the ESP32)
+        refreshLocation();
         // Start real-time background sync (every 3 seconds)
         startAutoRefresh(interval: const Duration(seconds: 3));
       }
@@ -683,85 +676,32 @@ class SetuProvider with ChangeNotifier {
     return (success: false, message: err);
   }
 
-  /// Refreshes live ambient weather from Open-Meteo for the current region/coordinates
-  Future<void> refreshLiveWeather({bool requestGps = false}) async {
-    _isLoadingWeather = true;
-    _weatherErrorMessage = null;
+  /// Finds the farm location from the phone GPS (or IP) and saves it to the profile.
+  /// Only the location is kept: no outside weather is fetched, because the shed
+  /// readings come straight from the ESP32 sensors.
+  Future<void> refreshLocation({bool requestGps = false}) async {
+    if (!requestGps && _latitude != null && _longitude != null) return;
+    _isLocating = true;
     notifyListeners();
-
     try {
-      if (requestGps || _latitude == null || _longitude == null) {
-        final liveLoc = await _weatherService.resolveLiveLocation();
-        if (liveLoc != null) {
-          _latitude = liveLoc['lat'];
-          _longitude = liveLoc['lon'];
-          _region = liveLoc['locationName'];
-          _isDeviceLocation = liveLoc['isGps'] ?? false;
-        }
-      }
-
-      final weather = await _weatherService.fetchLiveWeather(
-        latitude: _latitude,
-        longitude: _longitude,
-        customLocationName: (_region.isNotEmpty && _region != 'My Rearing Shed') ? _region : null,
-      );
-      _liveWeather = weather;
-      _latitude = weather.latitude;
-      _longitude = weather.longitude;
-      _region = weather.locationName;
-      _isDeviceLocation = weather.isGps;
-
-      // Sync detected GPS location with backend profile so Admin Web and API stay in sync
-      if (_isLoggedIn && _latitude != null && _longitude != null) {
+      final liveLoc = await _locationService.resolveLiveLocation();
+      if (liveLoc == null) return;
+      _latitude = liveLoc['lat'];
+      _longitude = liveLoc['lon'];
+      _region = liveLoc['locationName'];
+      _isDeviceLocation = liveLoc['isGps'] ?? false;
+      _shedData = _shedData.copyWith(region: _region);
+      if (_isLoggedIn) {
         _apiService.updateProfile({
           'region': _region,
           'latitude': _latitude,
           'longitude': _longitude,
         });
       }
-
-      // Sync real-time microclimate and IoT sensor readings from backend
-      if (_isLoggedIn) {
-        try {
-          final serverShed = await _apiService.getShedStatus(
-            _shedData.shedId,
-            lat: _latitude,
-            lon: _longitude,
-            region: _region,
-          );
-          if (serverShed != null) {
-            _shedData = serverShed.copyWith(
-              outsideTemp: weather.temperature,
-              outsideHumidity: weather.humidity,
-              region: weather.locationName,
-            );
-          } else {
-            _shedData = _shedData.copyWith(
-              outsideTemp: weather.temperature,
-              outsideHumidity: weather.humidity,
-              region: weather.locationName,
-            );
-          }
-        } catch (_) {
-          _shedData = _shedData.copyWith(
-            outsideTemp: weather.temperature,
-            outsideHumidity: weather.humidity,
-            region: weather.locationName,
-          );
-        }
-      } else {
-        _shedData = _shedData.copyWith(
-          outsideTemp: weather.temperature,
-          outsideHumidity: weather.humidity,
-          region: weather.locationName,
-        );
-      }
-      _updateAdviceForWeather();
-      _syncTelemetryToBackend();
-    } catch (e) {
-      _weatherErrorMessage = e.toString();
+    } catch (_) {
+      // Location is optional: the app works on sensor data alone.
     } finally {
-      _isLoadingWeather = false;
+      _isLocating = false;
       notifyListeners();
     }
   }
@@ -773,11 +713,11 @@ class SetuProvider with ChangeNotifier {
       return (success: false, message: 'Please enter a valid location name.');
     }
 
-    _isLoadingWeather = true;
+    _isLocating = true;
     notifyListeners();
 
     try {
-      final geo = await _weatherService.geocodeAddress(clean);
+      final geo = await _locationService.geocodeAddress(clean);
       if (geo != null) {
         _region = geo['region'] ?? clean;
         _latitude = geo['lat'];
@@ -812,23 +752,22 @@ class SetuProvider with ChangeNotifier {
       });
 
       // Update weather immediately
-      await refreshLiveWeather();
       return (success: true, message: 'Location set to $_region');
     } catch (e) {
       return (success: false, message: 'Error setting location: $e');
     } finally {
-      _isLoadingWeather = false;
+      _isLocating = false;
       notifyListeners();
     }
   }
 
   /// Requests phone GPS permission and updates location from device GPS
   Future<({bool success, String message})> detectAndSetDeviceLocation() async {
-    _isLoadingWeather = true;
+    _isLocating = true;
     notifyListeners();
 
     try {
-      final res = await _weatherService.acquireDeviceLocation();
+      final res = await _locationService.acquireDeviceLocation();
       if (!res['success']) {
         final String errMsg = res['error']?.toString() ?? 'Could not detect device location.';
         return (success: false, message: errMsg);
@@ -852,36 +791,12 @@ class SetuProvider with ChangeNotifier {
         'longitude': _longitude,
       });
 
-      // Fetch weather for acquired coordinates
-      await refreshLiveWeather();
       return (success: true, message: 'Device location updated: $_region');
     } catch (e) {
       return (success: false, message: 'Failed to obtain GPS: $e');
     } finally {
-      _isLoadingWeather = false;
+      _isLocating = false;
       notifyListeners();
-    }
-  }
-
-  void _updateAdviceForWeather() {
-    if (_liveWeather != null) {
-      final t = _liveWeather!.temperature;
-      final h = _liveWeather!.humidity.toInt();
-      final loc = _liveWeather!.locationName;
-      final isCoolerOn = _shedData.actuators.cooler;
-      final isHeaterOn = _shedData.actuators.heater;
-
-      _aiAdvice = AIAdvice(
-        whyText: 'Live outside weather at $loc is $t°C, $h% RH (${_liveWeather!.condition}). ${_liveWeather!.silkwormAdvisory}',
-        currentAction: isCoolerOn ? 'Cooling is ON' : (isHeaterOn ? 'Heating is ON' : 'Microclimate Balanced'),
-        targetDescription: 'Maintaining optimal conditions for ${currentStageInfo.name} silkworms.',
-        bulletPoints: [
-          'Outside temperature is currently $t°C with $h% relative humidity.',
-          _liveWeather!.silkwormAdvisory,
-          'Setu dynamically accounts for outside microclimate to protect rearing trays.',
-        ],
-        language: _locale.languageCode,
-      );
     }
   }
 
@@ -1334,7 +1249,7 @@ class SetuProvider with ChangeNotifier {
       } else if (cooler) {
         overallStatus = 'TOO_WARM';
         headline = 'Too Warm — Cooling Active';
-        subline = 'Shed is ${curTemp.toStringAsFixed(1)}°C (target ${_tempSetPoint.toStringAsFixed(1)}°C). Cooler, water pump and fan are running.';
+        subline = 'Shed is ${curTemp.toStringAsFixed(1)}°C (target ${_tempSetPoint.toStringAsFixed(1)}°C). Water pump and fan are running.';
       } else if (heater) {
         overallStatus = 'TOO_COOL';
         headline = 'Too Cool — Heating Active';
@@ -1379,10 +1294,10 @@ class SetuProvider with ChangeNotifier {
     // Update AI advice to match active precautions
     if (cooler) {
       _aiAdvice = _aiAdvice.copyWith(
-        currentAction: 'Cooler & Motor Pump ON (${auto ? 'Target: ${_tempSetPoint.toStringAsFixed(1)}°C' : 'Manual Override'})',
+        currentAction: 'Water Pump & Fan ON (${auto ? 'Target: ${_tempSetPoint.toStringAsFixed(1)}°C' : 'Manual Override'})',
         whyText: auto
-            ? 'Shed temperature is ${curTemp.toStringAsFixed(1)}°C, which is above your setpoint of ${_tempSetPoint.toStringAsFixed(1)}°C. Cooler and water motor pump are actively running to lower temperature.'
-            : 'Manual override active: Evaporative cooler and water motor pump are running.',
+            ? 'Shed temperature is ${curTemp.toStringAsFixed(1)}°C, which is above your setpoint of ${_tempSetPoint.toStringAsFixed(1)}°C. Water pump and fan are running to lower the temperature.'
+            : 'Manual override active: water pump is running.',
         targetDescription: 'Targeting ${_tempSetPoint.toStringAsFixed(1)}°C and ${_humSetPoint.toInt()}% humidity for healthy growth.',
       );
     } else if (heater) {
@@ -1560,8 +1475,6 @@ class SetuProvider with ChangeNotifier {
         humidity: _shedData.indoorHumidity,
         airQuality: _shedData.indoorAirQuality,
         lightLux: _shedData.indoorLightLux,
-        outsideTemp: _shedData.outsideTemp,
-        outsideHumidity: _shedData.outsideHumidity,
       );
     } catch (_) {}
   }
@@ -1700,7 +1613,7 @@ class SetuProvider with ChangeNotifier {
 
     try {
       if (refreshGps) {
-        await refreshLiveWeather(requestGps: true);
+        await refreshLocation(requestGps: true);
       }
 
       final serverShed = await _apiService.getShedStatus(
@@ -1716,8 +1629,6 @@ class SetuProvider with ChangeNotifier {
       }
 
       if (serverShed != null) {
-        final outTemp = _liveWeather?.temperature ?? serverShed.outsideTemp;
-        final outHum = _liveWeather?.humidity ?? serverShed.outsideHumidity;
         final reg = (_region.isNotEmpty && _region != 'My Rearing Shed') ? _region : serverShed.region;
         final hasAuthoritativeDeviceStatus =
             deviceStatus != null && deviceStatus.containsKey('assigned_device_id');
@@ -1751,8 +1662,6 @@ class SetuProvider with ChangeNotifier {
           _lightBrightness = serverShed.actuators.lightBrightness;
 
           _shedData = serverShed.copyWith(
-            outsideTemp: outTemp,
-            outsideHumidity: outHum,
             region: reg,
             assignedDeviceId: hasMergedDev ? mergedDevId : null,
             clearAssignedDevice: !hasMergedDev,
@@ -1762,8 +1671,6 @@ class SetuProvider with ChangeNotifier {
           );
         } else {
           _shedData = serverShed.copyWith(
-            outsideTemp: outTemp,
-            outsideHumidity: outHum,
             region: reg,
             tempTarget: _tempSetPoint,
             humidityTarget: _humSetPoint,
@@ -1836,8 +1743,6 @@ class SetuProvider with ChangeNotifier {
         indoorHumidity: 74.0,
         indoorAirQuality: 88.0,
         indoorLightLux: 24.0,
-        outsideTemp: 34.2,
-        outsideHumidity: 58.0,
         actuators: ActuatorStates(cooler: true, fan: false, heater: false, light: true, lightBrightness: 35),
         isAutoMode: true,
         tempTarget: 26.0,
@@ -1861,8 +1766,6 @@ class SetuProvider with ChangeNotifier {
         indoorHumidity: 68.0,
         indoorAirQuality: 82.0,
         indoorLightLux: 28.0,
-        outsideTemp: 37.8,
-        outsideHumidity: 45.0,
         actuators: ActuatorStates(cooler: true, fan: true, heater: false, light: true, lightBrightness: 25),
         isAutoMode: true,
         tempTarget: 26.0,
@@ -1886,8 +1789,6 @@ class SetuProvider with ChangeNotifier {
         indoorHumidity: 82.0,
         indoorAirQuality: 85.0,
         indoorLightLux: 2.0,
-        outsideTemp: 16.5,
-        outsideHumidity: 88.0,
         actuators: ActuatorStates(cooler: false, fan: false, heater: true, light: false, lightBrightness: 0),
         isAutoMode: true,
         tempTarget: 26.0,
@@ -1912,8 +1813,6 @@ class SetuProvider with ChangeNotifier {
         indoorHumidity: 76.0,
         indoorAirQuality: 64.0,
         indoorLightLux: 22.0,
-        outsideTemp: 32.0,
-        outsideHumidity: 60.0,
         actuators: ActuatorStates(cooler: false, fan: true, heater: false, light: true, lightBrightness: 35),
         isAutoMode: true,
         tempTarget: 26.0,
@@ -1938,8 +1837,6 @@ class SetuProvider with ChangeNotifier {
         indoorHumidity: 75.0,
         indoorAirQuality: 90.0,
         indoorLightLux: 2.0,
-        outsideTemp: 22.0,
-        outsideHumidity: 70.0,
         actuators: ActuatorStates(cooler: false, fan: false, heater: false, light: false, lightBrightness: 0),
         isAutoMode: true,
         tempTarget: 26.0,

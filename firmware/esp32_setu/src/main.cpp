@@ -325,10 +325,8 @@ String htmlEscape(const String& input) {
 // ============================================================================
 
 void writePhysicalOutputs(const ActuatorState& st) {
-    const uint8_t coolerLvl = relayLevel(st.cooler);
     digitalWrite(PIN_HEATER, relayLevel(st.heater));
-    digitalWrite(PIN_COOLER, coolerLvl);
-    digitalWrite(PIN_COOLER_MOTOR, coolerLvl);
+    digitalWrite(PIN_COOLER_MOTOR, relayLevel(st.cooler));  // cooling runs the water pump
     digitalWrite(PIN_FAN, relayLevel(st.fan));
 
     // Single-pin bulb control: brightness IS the on/off state. 0% == fully
@@ -341,7 +339,6 @@ void initHardwarePins() {
     const uint8_t offLvl = relayLevel(false);
     const uint8_t relayPins[] = {
         PIN_HEATER,
-        PIN_COOLER,
         PIN_COOLER_MOTOR,
         PIN_FAN
     };
@@ -383,14 +380,13 @@ bool applyActuatorState(ActuatorState next, const char* sourceTag, bool* outInte
         next.cooler = false;
         interlockTriggered = true;
         g_lastInterlockMs = millis();
-        Serial.printf("# [SAFETY:%s] Interlock violation prevented: heater & cooler both requested ON -> forced BOTH OFF\n", sourceTag);
+        Serial.printf("# [SAFETY:%s] Interlock violation prevented: heater & water pump both requested ON -> forced BOTH OFF\n", sourceTag);
     }
 
     // Break-before-make dead-time when reversing between heating and cooling.
     if ((g_actuators.heater && next.cooler) || (g_actuators.cooler && next.heater)) {
         const uint8_t offLvl = relayLevel(false);
         digitalWrite(PIN_HEATER, offLvl);
-        digitalWrite(PIN_COOLER, offLvl);
         digitalWrite(PIN_COOLER_MOTOR, offLvl);
         delay(INTERLOCK_DEADTIME_MS);
     }
@@ -462,7 +458,7 @@ bool setSingleActuator(
             next.heater = false;
             interlock = true;
             g_lastInterlockMs = millis();
-            Serial.printf("# [SAFETY:%s] Interlock: turning Cooler ON forcibly turned Heater OFF\n", sourceTag);
+            Serial.printf("# [SAFETY:%s] Interlock: turning Water Pump ON forcibly turned Heater OFF\n", sourceTag);
         }
     } else if (name == "heater") {
         next.heater = state;
@@ -470,7 +466,7 @@ bool setSingleActuator(
             next.cooler = false;
             interlock = true;
             g_lastInterlockMs = millis();
-            Serial.printf("# [SAFETY:%s] Interlock: turning Heater ON forcibly turned Cooler + Motor OFF\n", sourceTag);
+            Serial.printf("# [SAFETY:%s] Interlock: turning Heater ON forcibly turned Water Pump OFF\n", sourceTag);
         }
     } else if (name == "fan") {
         next.fan = state;
@@ -848,7 +844,7 @@ void runAutoControl() {
 
     if (relayChanged) {
         g_autoSwitchedRelay = true;
-        Serial.printf("# [AUTO] T=%.1fC H=%.0f%% air=%.0f%% lux=%.0f -> cooler+pump=%d fan=%d heater=%d light=%d%%\n",
+        Serial.printf("# [AUTO] T=%.1fC H=%.0f%% air=%.0f%% lux=%.0f -> pump=%d fan=%d heater=%d light=%d%%\n",
                       g_sensors.temperature, g_sensors.humidity, g_sensors.airQuality, g_sensors.lightLux,
                       out.cooler ? 1 : 0, out.fan ? 1 : 0, out.heater ? 1 : 0, out.lightBrightness);
     }
@@ -1003,7 +999,7 @@ void emitSerialTelemetry() {
 void printHelp() {
     Serial.println(F("# === Setu ESP32 Hardware Controller (115200 baud) ==="));
     Serial.printf("# Device ID: %s | MAC: %s\n", buildDeviceId().c_str(), g_hardwareMac.c_str());
-    Serial.println(F("# Outputs: Cooler=GPIO26 + Motor=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightPWM=GPIO33 (single-pin, 0%=off)"));
+    Serial.println(F("# Outputs: WaterPump=GPIO19 | Fan=GPIO27 | Heater=GPIO25 | LightPWM=GPIO33 (single-pin, 0%=off)"));
     Serial.println(F("# Sensors: DHT11=GPIO4 | MQ gas AO=GPIO34 (via 10k/20k divider) | LDR=GPIO35 | optional I2C=SDA21/SCL22 | LED=GPIO2"));
     Serial.println(F("# Automatic control (thresholds normally come from the app; manual commands switch it off):"));
     Serial.println(F("#   AUTO ON | AUTO OFF            (Board switches outputs itself from the sensors)"));
@@ -1012,9 +1008,9 @@ void printHelp() {
     Serial.println(F("#   CAL_AIR                       (In clean air after warm-up: make this reading 100%)"));
     Serial.println(F("#   CAL_LUX <lux>                 (Match the LDR to a lux meter reading)"));
     Serial.println(F("# Human Commands:"));
-    Serial.println(F("#   COOLER ON | COOLER OFF        (Controls GPIO 26 + GPIO 19 together; turns Heater OFF)"));
+    Serial.println(F("#   PUMP ON | PUMP OFF            (Water pump GPIO 19; turns Heater OFF. COOLER ON/OFF also works)"));
     Serial.println(F("#   FAN ON | FAN OFF              (Controls GPIO 27)"));
-    Serial.println(F("#   HEATER ON | HEATER OFF        (Controls GPIO 25; turns Cooler + Motor OFF)"));
+    Serial.println(F("#   HEATER ON | HEATER OFF        (Controls GPIO 25; turns Water Pump OFF)"));
     Serial.println(F("#   LIGHT ON | LIGHT OFF          (Controls GPIO 33 PWM; 0% duty = off)"));
     Serial.println(F("#   LIGHT <0-100>                 (Sets bulb PWM brightness 0..100%)"));
     Serial.println(F("#   ALL OFF                       (Forces all actuators OFF)"));
@@ -1050,7 +1046,7 @@ void printStatus() {
         g_cfg.apiBase.length() > 0 ? g_cfg.apiBase.c_str() : "-"
     );
     Serial.printf(
-        "# RELAYS | cooler=%d (GPIO26+19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d pwm=%d%% (GPIO33, single-pin)\n",
+        "# RELAYS | pump=%d (GPIO19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d pwm=%d%% (GPIO33, single-pin)\n",
         g_actuators.cooler ? 1 : 0,
         g_actuators.fan ? 1 : 0,
         g_actuators.heater ? 1 : 0,
@@ -1079,7 +1075,7 @@ void startSelfTest() {
     g_testStepStartMs = millis();
     Serial.println(F("# [TEST] Starting sequential safe relay test (interlock verified)..."));
     setSingleActuator("cooler", true, 0, false, "self_test");
-    Serial.println(F("# [TEST] Step 1/5: COOLER + COOLER_MOTOR ON (GPIO 26 + GPIO 19)"));
+    Serial.println(F("# [TEST] Step 1/5: WATER PUMP ON (GPIO 19)"));
 }
 
 void updateSelfTest() {
@@ -1095,7 +1091,7 @@ void updateSelfTest() {
     if (g_testStep == 2) {
         setSingleActuator("cooler", false, 0, false, "self_test");
         setSingleActuator("fan", true, 0, false, "self_test");
-        Serial.println(F("# [TEST] Step 2/5: COOLER OFF, FAN ON (GPIO 27)"));
+        Serial.println(F("# [TEST] Step 2/5: WATER PUMP OFF, FAN ON (GPIO 27)"));
     } else if (g_testStep == 3) {
         setSingleActuator("fan", false, 0, false, "self_test");
         setSingleActuator("heater", true, 0, false, "self_test");
@@ -1193,11 +1189,11 @@ void handleTextCommand(const String& rawLine) {
     upper.toUpperCase();
 
     bool interlock = false;
-    if (upper == "COOLER ON") {
+    if (upper == "COOLER ON" || upper == "PUMP ON") {
         beginManualCommand();
         setSingleActuator("cooler", true, 0, false, "serial_cli", &interlock);
         emitAck("COOLER_ON", true, interlock);
-    } else if (upper == "COOLER OFF") {
+    } else if (upper == "COOLER OFF" || upper == "PUMP OFF") {
         beginManualCommand();
         setSingleActuator("cooler", false, 0, false, "serial_cli", &interlock);
         emitAck("COOLER_OFF", true, interlock);
@@ -1962,7 +1958,7 @@ void applyCloudSyncOrAssignment(const JsonDocument& doc, const char* msgType, co
     bool interlock = false;
     applyDesiredState(doc.as<JsonObjectConst>(), "cloud_sync", &interlock);
 
-    Serial.printf("# [CLOUD] %s -> farmer=%s shed=%s mode=%s (cooler=%d fan=%d heater=%d light=%d pwm=%d%%)\n",
+    Serial.printf("# [CLOUD] %s -> farmer=%s shed=%s mode=%s (pump=%d fan=%d heater=%d light=%d pwm=%d%%)\n",
                   msgType,
                   g_assignedFarmerId.c_str(),
                   g_cfg.shedId.length() > 0 ? g_cfg.shedId.c_str() : "-",

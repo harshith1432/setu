@@ -606,7 +606,7 @@
 <div class="actuator-panel-grid" style="display: flex; flex-direction: column; gap: 8px;">
 <div class="actuator-item" id="overviewActCooler">
 <div class="actuator-info">
-<span class="actuator-name">Evaporative Cooler</span>
+<span class="actuator-name">Water Pump</span>
 <span class="actuator-sub">Water pump &amp; pads</span>
 </div>
 <span class="act-state">STANDBY</span>
@@ -783,13 +783,13 @@
 <span>Hardware Actuator Controls &amp; Safety Interlocks</span>
 </div>
 <p style="font-size: 0.82rem; color: var(--text-secondary); margin-bottom: 12px;">
-              Heater and Cooler are electrically mutually-exclusive in firmware to prevent thermal shorting.
+              Heater and Water Pump are electrically mutually-exclusive in firmware to prevent thermal shorting.
             </p>
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px;">
 <div class="detail-card">
-<h4>Evaporative Cooler</h4>
+<h4>Water Pump</h4>
 <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 12px;">Active cooling pad &amp; pump.</p>
-<button class="btn btn-skin btn-sm" id="btnToggleCooler" onclick="triggerActuatorCommand('cooler')">Toggle Cooler</button>
+<button class="btn btn-skin btn-sm" id="btnToggleCooler" onclick="triggerActuatorCommand('cooler')">Toggle Water Pump</button>
 </div>
 <div class="detail-card">
 <h4>Electric Heating Element</h4>

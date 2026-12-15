@@ -3,9 +3,9 @@ import 'package:flutter/foundation.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import '../models/live_weather_data.dart';
 
-class LocationWeatherService {
+/// Finds the farm location (GPS, IP or a typed place name). It fetches no weather.
+class LocationService {
   /// Specifically acquires live device location, returning a status map
   Future<Map<String, dynamic>> acquireDeviceLocation() async {
     final live = await resolveLiveLocation();
@@ -249,65 +249,5 @@ class LocationWeatherService {
     return 'Lat ${lat.toStringAsFixed(2)}, Lon ${lon.toStringAsFixed(2)}';
   }
 
-  /// Fetches live real-time temperature, humidity and microclimate metrics from Open-Meteo.
-  /// Throws Exception if live location cannot be detected or network fails.
-  Future<LiveWeatherData> fetchLiveWeather({
-    double? latitude,
-    double? longitude,
-    String? customLocationName,
-  }) async {
-    double? lat = latitude;
-    double? lon = longitude;
-    String? locName = customLocationName;
-    bool isGps = latitude != null;
 
-    // If specific coordinates were not passed, resolve them live
-    if (lat == null || lon == null) {
-      if (customLocationName != null && customLocationName.trim().isNotEmpty) {
-        final geo = await geocodeAddress(customLocationName);
-        if (geo != null) {
-          lat = geo['lat'];
-          lon = geo['lon'];
-          locName = geo['locationName'];
-          isGps = false;
-        }
-      }
-
-      if (lat == null || lon == null) {
-        final liveLoc = await resolveLiveLocation();
-        if (liveLoc != null) {
-          lat = liveLoc['lat'];
-          lon = liveLoc['lon'];
-          locName = liveLoc['locationName'];
-          isGps = liveLoc['isGps'] ?? false;
-        }
-      }
-    }
-
-    if (lat == null || lon == null) {
-      throw Exception('Unable to detect live location. Please enable GPS or verify internet connectivity.');
-    }
-
-    final url = Uri.parse(
-      'https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=auto',
-    );
-
-    final response = await http.get(url).timeout(const Duration(seconds: 8));
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      final current = data['current'];
-      if (current != null) {
-        return LiveWeatherData.fromOpenMeteo(
-          currentJson: current,
-          lat: lat,
-          lon: lon,
-          locationName: locName ?? 'Live Location',
-          isGps: isGps,
-        );
-      }
-    }
-
-    throw Exception('Failed to retrieve live weather data from server (HTTP ${response.statusCode}).');
-  }
 }

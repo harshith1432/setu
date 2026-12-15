@@ -9,9 +9,10 @@
 // USB UART0 (CP2102 bridge): TX0 = GPIO 1, RX0 = GPIO 3 (115200 baud).
 
 // --- Actuator Outputs ---
-constexpr uint8_t PIN_HEATER       = 25;  // Heater relay (interlocked against cooler)
-constexpr uint8_t PIN_COOLER       = 26;  // Cooler relay (coupled with PIN_COOLER_MOTOR)
-constexpr uint8_t PIN_COOLER_MOTOR = 19;  // Cooler pump/motor relay (always mirrors PIN_COOLER)
+constexpr uint8_t PIN_HEATER       = 25;  // Heater relay (interlocked against cooling)
+// Cooling = water pump wetting the cooler pads + ventilation fan. The cooler itself takes no
+// power, so it has no relay and GPIO 26 is free. "cooler" in the protocol means cooling.
+constexpr uint8_t PIN_COOLER_MOTOR = 19;  // Water pump relay (ON while cooling)
 constexpr uint8_t PIN_FAN          = 27;  // Ventilation / exhaust fan relay
 // GPIO32 is now free: the bulb's old separate ON/OFF relay was merged into
 // PIN_LIGHT_PWM alone -- 0% duty IS off, no second pin needed.
@@ -45,7 +46,7 @@ constexpr float LDR_GAMMA        = 0.7f;
 constexpr float MAX_LUX          = 500.0f;
 
 // --- DHT Failure Handling ---
-constexpr uint8_t DHT_MAX_FAILED_POLLS = 6;  // ~15 s without a good read -> heater and cooler are switched OFF
+constexpr uint8_t DHT_MAX_FAILED_POLLS = 6;  // ~15 s without a good read -> heater and water pump are switched OFF
 
 // --- LEDC PWM Configuration ---
 constexpr uint8_t  LIGHT_PWM_CHANNEL    = 0;

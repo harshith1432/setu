@@ -432,8 +432,6 @@ class FirestoreService {
       indoorHumidity: ((map['indoor_humidity'] ?? map['indoor_hum']) as num?)?.toDouble() ?? 80.0,
       indoorAirQuality: ((map['indoor_air_quality'] ?? map['air_quality']) as num?)?.toDouble() ?? 88.0,
       indoorLightLux: ((map['indoor_light_lux'] ?? map['light_lux']) as num?)?.toDouble() ?? 22.0,
-      outsideTemp: (map['outside_temp'] as num?)?.toDouble() ?? 34.2,
-      outsideHumidity: (map['outside_humidity'] as num?)?.toDouble() ?? 58.0,
       actuators: ActuatorStates.fromJson(actMap),
       isAutoMode: map['is_auto_mode'] ?? true,
       isAdvancedMode: map['is_advanced_mode'] ?? false,
