@@ -24,6 +24,7 @@ Production firmware for the **ESP32 DevKit v1 (CP2102 USB-to-UART)** controlling
 | `fan` (`🌀 Fan`) | **GPIO 27** (`PIN_FAN`) | Digital Relay Output | Exhaust / ventilation fan relay. |
 | `heater` (`🔥 Heater`) | **GPIO 25** (`PIN_HEATER`) | Digital Relay Output | **Interlocked** against the water pump. |
 | `light` + `light_brightness` (`💡 Bulb`, `0–100%`) | **GPIO 33** (`PIN_LIGHT_PWM`) | LEDC PWM (`5 kHz`, 8-bit `0–255`) | Single pin for both on/off and dimming — `0%` duty IS off, no separate relay pin. Dimmable LED / logic-level MOSFET dimmer driver (`0%` = `0`, `100%` = `255`). GPIO32 (formerly a dedicated ON/OFF relay) is now free for other use. |
+| `light` in relay mode (`LIGHT_MODE RELAY`) | **GPIO 33** to relay `IN4` (K4) | Digital Relay Output | On/off only, honours `ACTIVE_LOW`; brightness reads `100%` when on. Default is PWM. |
 
 ### Sensors
 
@@ -63,6 +64,7 @@ The ESP32 applies the thresholds itself, so control continues when the internet 
 | Air quality below target | fan ON (OFF 4 % above target) |
 | Light below target | light ON, dimmed until the LDR reads the target |
 | Light above target | light dimmed, then OFF |
+| Relay light (`LIGHT_MODE RELAY`) | ON below target; OFF once the room alone is above target |
 
 A relay waits at least 10 s between switches. If the DHT11 stops answering, heater and water pump turn OFF.
 The rules are in `include/control_logic.h`, with PC tests in `test/host/test_control_logic.cpp`.
@@ -156,6 +158,7 @@ Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
 - `SET_TEMP <°C>`, `SET_HUM <%>`, `SET_AIR <%>`, `SET_LUX <lux>` (thresholds)
 - `CAL_AIR` (in fresh air), `CAL_LUX <lux>` (sensor calibration)
 - `ACTIVE_LOW 1` / `ACTIVE_LOW 0`
+- `LIGHT_MODE RELAY` / `LIGHT_MODE PWM` (saved, then reboots: relay on/off on K4, or LED dimming)
 - `SET_WIFI <ssid> <password>`
 - `SET_API <base_url>` (defaults to `https://setu-8vh9.onrender.com`; supports LAN `http://192.168.x.x:8000` -> `ws://`)
 - `SET_KEY <device_key>` (optional `X-Device-Key` override)
@@ -191,3 +194,19 @@ Open a Serial Monitor at `115200` baud (Newline / LF or CRLF):
 7. **Sensor Telemetry:** When assigned, the ESP32 sends a `TELEMETRY` frame when readings change (at most every `10 s`, or `3 s` after a relay switches) and at least once per minute. It carries the readings, relay states, thresholds and `metrics` (sensor health, heat index, dew point, VPD, absolute humidity, gas sensor mV, light level, Wi-Fi signal, uptime).
 
 > **Security Note:** Never commit `include/secrets.h` or place real Wi-Fi passwords or private keys in tracked files. Runtime provisioning via SoftAP or USB Serial stores credentials strictly in ESP32 NVS flash.
+
+## 4-channel 12 V relay module (JQC3F-12VDC, PC817 inputs)
+
+The module is active-LOW: type `ACTIVE_LOW 1` once. Remove the `VCC`-`JD-VCC` jumper so the ESP32 stays isolated from 12 V.
+
+| Module pin | Connect to |
+|---|---|
+| `VCC` (input row) | ESP32 **3V3** |
+| `IN1` | **GPIO 19**, water pump (K1) |
+| `IN2` | **GPIO 27**, ventilation fan (K2) |
+| `IN3` | **GPIO 25**, heater (K3) |
+| `IN4` | **GPIO 33**, light (K4), after `LIGHT_MODE RELAY` |
+| `GND` (input row) | 12 V adapter **-** (not ESP32 GND) |
+| `JD-VCC` | 12 V adapter **+** |
+
+Wire each load through the relay's **COM** (middle screw) and **NO**. A 5 mm LED on K4 needs a 1 kΩ resistor in series on 12 V.

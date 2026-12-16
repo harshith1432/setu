@@ -77,6 +77,7 @@ struct DeviceConfig {
     String deviceKey;
     String deviceIdOverride;
     bool relayActiveLow = false;
+    bool lightRelay = false;  // true: G33 drives a relay (on/off), false: PWM dimming
 };
 
 static Preferences g_prefs;
@@ -329,6 +330,12 @@ void writePhysicalOutputs(const ActuatorState& st) {
     digitalWrite(PIN_COOLER_MOTOR, relayLevel(st.cooler));  // cooling runs the water pump
     digitalWrite(PIN_FAN, relayLevel(st.fan));
 
+    if (g_cfg.lightRelay) {
+        // Light on a relay (LIGHT_MODE RELAY): plain on/off, honouring ACTIVE_LOW.
+        digitalWrite(PIN_LIGHT_PWM, relayLevel(st.lightBrightness > 0));
+        return;
+    }
+
     // Single-pin bulb control: brightness IS the on/off state. 0% == fully
     // off, no separate relay pin needed (there used to be one on PIN_LIGHT_RELAY).
     const uint8_t duty = static_cast<uint8_t>((constrain(st.lightBrightness, 0, 100) * 255 + 50) / 100);
@@ -348,13 +355,19 @@ void initHardwarePins() {
         digitalWrite(pin, offLvl);
     }
 
+    if (g_cfg.lightRelay) {
+        digitalWrite(PIN_LIGHT_PWM, offLvl);
+        pinMode(PIN_LIGHT_PWM, OUTPUT);
+        digitalWrite(PIN_LIGHT_PWM, offLvl);
+    } else {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-    ledcAttach(PIN_LIGHT_PWM, LIGHT_PWM_FREQ_HZ, LIGHT_PWM_RES_BITS);
+        ledcAttach(PIN_LIGHT_PWM, LIGHT_PWM_FREQ_HZ, LIGHT_PWM_RES_BITS);
 #else
-    ledcSetup(LIGHT_PWM_CHANNEL, LIGHT_PWM_FREQ_HZ, LIGHT_PWM_RES_BITS);
-    ledcAttachPin(PIN_LIGHT_PWM, LIGHT_PWM_CHANNEL);
+        ledcSetup(LIGHT_PWM_CHANNEL, LIGHT_PWM_FREQ_HZ, LIGHT_PWM_RES_BITS);
+        ledcAttachPin(PIN_LIGHT_PWM, LIGHT_PWM_CHANNEL);
 #endif
-    writeLightPwmDuty(0);
+        writeLightPwmDuty(0);
+    }
 
     pinMode(PIN_STATUS_LED, OUTPUT);
     digitalWrite(PIN_STATUS_LED, LOW);
@@ -372,6 +385,9 @@ bool applyActuatorState(ActuatorState next, const char* sourceTag, bool* outInte
         next.lightBrightness = DEFAULT_LIGHT_PWM;
     } else if (!next.light) {
         next.lightBrightness = 0;
+    }
+    if (g_cfg.lightRelay && next.light) {
+        next.lightBrightness = 100;  // a relay light is fully on or off
     }
 
     // Hard firmware safety interlock: Heater and Cooler(+Motor) can NEVER run together.
@@ -509,6 +525,7 @@ void loadConfigFromNvs() {
     String nvsKey   = g_prefs.getString("device_key", "");
     String nvsDevId = g_prefs.getString("device_id", "");
     g_cfg.relayActiveLow = g_prefs.getBool("active_low", false);
+    g_cfg.lightRelay = g_prefs.getBool("light_relay", false);
     g_autoMode = g_prefs.getBool("auto_on", false);
     g_targets.temperature = g_prefs.getFloat("t_temp", DEFAULT_TEMP_TARGET_C);
     g_targets.humidity = g_prefs.getFloat("t_hum", DEFAULT_HUMIDITY_TARGET);
@@ -949,6 +966,7 @@ void emitAck(const char* cmdName, bool ok, bool interlockTriggered, const char* 
     }
     doc["interlock_triggered"] = interlockTriggered;
     doc["relay_active_low"] = g_cfg.relayActiveLow;
+    doc["light_mode"] = g_cfg.lightRelay ? "relay" : "pwm";
     if (message != nullptr && message[0] != '\0') {
         doc["message"] = message;
     }
@@ -982,6 +1000,7 @@ void emitSerialTelemetry() {
     doc["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
     doc["ws_connected"] = g_wsConnected;
     doc["relay_active_low"] = g_cfg.relayActiveLow;
+    doc["light_mode"] = g_cfg.lightRelay ? "relay" : "pwm";
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["uptime_ms"] = millis();
 
@@ -1017,6 +1036,7 @@ void printHelp() {
     Serial.println(F("#   TEST                          (Sequential safe relay self-test)"));
     Serial.println(F("#   STATUS                        (Prints state & emits telemetry JSON)"));
     Serial.println(F("#   ACTIVE_LOW 1 | ACTIVE_LOW 0   (1=Active-LOW optocoupler, 0=Active-HIGH; saved in NVS)"));
+    Serial.println(F("#   LIGHT_MODE RELAY | PWM        (GPIO 33 drives a relay on/off, or dims an LED; saved, reboots)"));
     Serial.println(F("#   SET_WIFI <ssid> <pass>        (Save Wi-Fi in NVS and connect)"));
     Serial.println(F("#   SET_API <base_url>            (Save API base URL in NVS, e.g. https://setu-8vh9.onrender.com)"));
     Serial.println(F("#   SET_KEY <device_key>          (Save X-Device-Key in NVS)"));
@@ -1046,12 +1066,13 @@ void printStatus() {
         g_cfg.apiBase.length() > 0 ? g_cfg.apiBase.c_str() : "-"
     );
     Serial.printf(
-        "# RELAYS | pump=%d (GPIO19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d pwm=%d%% (GPIO33, single-pin)\n",
+        "# RELAYS | pump=%d (GPIO19) | fan=%d (GPIO27) | heater=%d (GPIO25) | light=%d pwm=%d%% (GPIO33, %s)\n",
         g_actuators.cooler ? 1 : 0,
         g_actuators.fan ? 1 : 0,
         g_actuators.heater ? 1 : 0,
         g_actuators.light ? 1 : 0,
-        g_actuators.lightBrightness
+        g_actuators.lightBrightness,
+        g_cfg.lightRelay ? "relay on/off" : "pwm dimming"
     );
     Serial.printf("# AUTO    | %s | temp=%.1fC hum=%.0f%% air=%.0f%% light=%.0f lux\n",
                   g_autoMode ? "ON" : "OFF", g_targets.temperature, g_targets.humidity,
@@ -1298,6 +1319,14 @@ void handleTextCommand(const String& rawLine) {
         }
     } else if (upper == "HELP" || upper == "?") {
         printHelp();
+    } else if (upper == "LIGHT_MODE RELAY" || upper == "LIGHT_MODE PWM") {
+        const bool relay = upper.endsWith("RELAY");
+        saveBoolPref("light_relay", relay);
+        Serial.printf("# [CONFIG] lightMode=%s saved to NVS, rebooting...\n", relay ? "RELAY" : "PWM");
+        emitAck("LIGHT_MODE", true, false);
+        Serial.flush();
+        delay(300);
+        ESP.restart();
     } else if (upper == "ACTIVE_LOW 1" || upper == "ACTIVE_LOW 0") {
         g_cfg.relayActiveLow = upper.endsWith("1");
         saveBoolPref("active_low", g_cfg.relayActiveLow);
@@ -2325,6 +2354,7 @@ void updateStatusLed() {
 void setup() {
     initHardwareIdentity();
     loadConfigFromNvs();
+    g_autoController.setOnOffLight(g_cfg.lightRelay);
     initHardwarePins();
 
     Serial.begin(SERIAL_BAUD_RATE);

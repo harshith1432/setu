@@ -126,6 +126,12 @@ public:
         learning_ = false;
     }
 
+    // true when the light hangs on a relay: it can only be fully on (100 %) or off.
+    void setOnOffLight(bool onOff) {
+        onOffLight_ = onOff;
+        learning_ = false;
+    }
+
     Outputs update(const ControlInputs& in, const Targets& t, const Outputs& now, uint32_t nowMs) {
         Outputs next = now;
         updateClimate(in, t, now, nowMs, next);
@@ -140,6 +146,7 @@ private:
     bool climateHeld_ = false;
     bool fanHeld_ = false;
     bool learning_ = false;
+    bool onOffLight_ = false;
     float ambientLux_ = 0.0f;
     float bulbLuxAtMin_ = 0.0f;  // light the LDR gets from our own bulb at LIGHT_MIN_PCT
 
@@ -200,6 +207,11 @@ private:
         const float low = t.lightLux - band;
         const float high = t.lightLux + band;
 
+        if (onOffLight_) {
+            updateLightOnOff(in, now, low, high, next);
+            return;
+        }
+
         if (now.lightBrightness <= 0) {
             learning_ = false;
             if (in.lightLux < low) {
@@ -236,6 +248,29 @@ private:
         }
         // Already at minimum and still too bright: off, if the room stays bright enough without us.
         if (in.lightLux - bulbLuxAtMin_ >= t.lightLux) {
+            next.lightBrightness = 0;
+        }
+    }
+
+    // Relay light: ON when darker than the band, OFF once the room alone is brighter
+    // than the band. The bulb's own share is measured on the first poll after it
+    // switches on (kept in bulbLuxAtMin_), so it does not switch itself off.
+    void updateLightOnOff(const ControlInputs& in, const Outputs& now, float low, float high, Outputs& next) {
+        if (now.lightBrightness <= 0) {
+            learning_ = false;
+            if (in.lightLux < low) {
+                ambientLux_ = in.lightLux;
+                learning_ = true;
+                next.lightBrightness = 100;
+            }
+            return;
+        }
+        if (learning_) {
+            learning_ = false;
+            bulbLuxAtMin_ = fmaxf(0.0f, in.lightLux - ambientLux_);
+            return;
+        }
+        if (in.lightLux - bulbLuxAtMin_ > high) {
             next.lightBrightness = 0;
         }
     }

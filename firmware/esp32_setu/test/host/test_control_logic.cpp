@@ -157,6 +157,46 @@ static void testSunrise() {
     check(o.lightBrightness == 0, "light off once daylight is enough");
 }
 
+// Relay light (LIGHT_MODE RELAY): only 0 % or 100 %, and no flicker.
+static void testLightRelay(float daylight, float bulbLux, const char* name, bool expectOn) {
+    AutoController c;
+    c.setOnOffLight(true);
+    Outputs o;
+    int switches = 0;
+    bool onlyFull = true;
+    for (int i = 0; i < 200; ++i) {
+        const float lux = daylight + (o.lightBrightness > 0 ? bulbLux : 0.0f);
+        Outputs n = c.update(air(26, 70, 95, lux), T, o, static_cast<uint32_t>(i) * 2500u);
+        onlyFull = onlyFull && (n.lightBrightness == 0 || n.lightBrightness == 100);
+        if (i >= 10 && n.lightBrightness != o.lightBrightness) {
+            ++switches;
+        }
+        o = n;
+    }
+    printf("  relay light %-22s -> %3d%%\n", name, o.lightBrightness);
+    check(onlyFull, name);
+    check(switches == 0, name);
+    check(expectOn == (o.lightBrightness == 100), name);
+}
+
+static void testSunriseRelay() {
+    AutoController c;
+    c.setOnOffLight(true);
+    Outputs o;
+    bool wasOn = false;
+    int switches = 0;
+    for (int i = 0; i < 400; ++i) {
+        const float daylight = i * 0.2f;
+        Outputs n = c.update(air(26, 70, 95, daylight + (o.lightBrightness > 0 ? 30.0f : 0.0f)), T, o, static_cast<uint32_t>(i) * 2500u);
+        switches += (n.lightBrightness != o.lightBrightness) ? 1 : 0;
+        o = n;
+        wasOn = wasOn || o.lightBrightness > 0;
+    }
+    check(wasOn, "relay light on while dark");
+    check(o.lightBrightness == 0, "relay light off once daylight is enough");
+    check(switches == 2, "relay light switches once on, once off");
+}
+
 int main() {
     testDerivedValues();
     testTemperature();
@@ -170,6 +210,11 @@ int main() {
     testLight(12, 0.4f, "dusk", false);
     testLight(60, 0.5f, "daylight", true);
     testSunrise();
+    testLightRelay(0, 30.0f, "dark room, bright bulb", true);
+    testLightRelay(0, 5.0f, "dark room, weak bulb", true);
+    testLightRelay(0, 0.0f, "LDR cannot see the bulb", true);
+    testLightRelay(60, 30.0f, "daylight", false);
+    testSunriseRelay();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
