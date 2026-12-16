@@ -93,7 +93,7 @@ class ConnectionManager:
 # A board's live report counts as current for this long (it reports at least once a minute).
 LIVE_REPORT_SECONDS = 180.0
 # Live readings stay in memory; the database gets one this often, or at once when a relay switches.
-TELEMETRY_PERSIST_SECONDS = 30.0
+TELEMETRY_PERSIST_SECONDS = 60.0
 MAX_METRICS = 32
 
 
@@ -467,8 +467,13 @@ class TelemetryService:
         if not edge or relays_switched or persist_due:
             session["persisted_at"] = now_mono
             self.history.append(reading_record)
+            stored = dict(session["latest_reading"])
+            if payload.device_id:
+                stored["device_id"] = payload.device_id
+            if edge and payload.metrics:
+                stored["metrics"] = self._clean_metrics(payload.metrics)
             try:
-                firestore_service.record_telemetry(payload.shed_id, reading_record)
+                firestore_service.record_telemetry(payload.shed_id, stored)
             except Exception as e:
                 logger.debug("Firestore telemetry record fallback: %s", e)
             save_telemetry_reading(reading_record)
